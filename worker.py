@@ -10,10 +10,6 @@ import psycopg
 from psycopg.rows import dict_row
 from cryptography.fernet import Fernet
 
-# =====================================
-# الإعدادات
-# =====================================
-
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 DATABASE_PATH = os.environ.get("DATABASE_PATH", "qureo.db")
 
@@ -26,7 +22,6 @@ ENCRYPTION_KEY = base64.urlsafe_b64encode(
         (SECRET_KEY + "|QUREO-JOB-ENCRYPTION").encode()
     ).digest()
 )
-
 fernet = Fernet(ENCRYPTION_KEY)
 
 POLL_SECONDS = 5
@@ -37,10 +32,6 @@ logging.basicConfig(
 )
 
 
-# =====================================
-# اتصال قاعدة البيانات
-# =====================================
-
 def connect_db():
     if DATABASE_URL:
         return psycopg.connect(
@@ -49,10 +40,7 @@ def connect_db():
             connect_timeout=20
         )
 
-    con = sqlite3.connect(
-        DATABASE_PATH,
-        timeout=30
-    )
+    con = sqlite3.connect(DATABASE_PATH, timeout=30)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     return con
@@ -61,13 +49,8 @@ def connect_db():
 def execute(con, sql, params=()):
     if DATABASE_URL:
         sql = sql.replace("?", "%s")
-
     return con.execute(sql, params)
 
-
-# =====================================
-# فك تشفير بيانات QUREO
-# =====================================
 
 def decrypt_credentials(blob):
     raw = fernet.decrypt(blob.encode()).decode()
@@ -75,18 +58,13 @@ def decrypt_credentials(blob):
     return student_id, student_password
 
 
-# =====================================
-# سحب عملية واحدة من الانتظار
-# =====================================
-
 def claim_job():
     con = connect_db()
 
     try:
         if DATABASE_URL:
-            # يمنع أكثر من Worker من أخذ نفس العملية
             job = execute(con, """
-                SELECT id, credential_blob
+                SELECT id, credential_blob, grade
                 FROM jobs
                 WHERE status='queued'
                   AND credential_blob IS NOT NULL
@@ -94,12 +72,10 @@ def claim_job():
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
             """).fetchone()
-
         else:
             con.execute("BEGIN IMMEDIATE")
-
             job = execute(con, """
-                SELECT id, credential_blob
+                SELECT id, credential_blob, grade
                 FROM jobs
                 WHERE status='queued'
                   AND credential_blob IS NOT NULL
@@ -111,35 +87,50 @@ def claim_job():
             con.commit()
             return None
 
-        execute(con, """
+        changed = execute(con, """
             UPDATE jobs
             SET status='running',
-                message='جاري تنفيذ العملية.'
+                message='جاري تجهيز العملية.'
             WHERE id=? AND status='queued'
         """, (job["id"],))
+
+        if changed.rowcount != 1:
+            con.rollback()
+            return None
 
         con.commit()
 
         return {
             "id": job["id"],
-            "credential_blob": job["credential_blob"]
+            "credential_blob": job["credential_blob"],
+            "grade": job["grade"] if "grade" in job.keys() else None
         }
 
     except Exception:
         con.rollback()
         raise
-
     finally:
         con.close()
 
 
-# =====================================
-# تحديث حالة العملية
-# =====================================
+def update_job_message(job_id, message):
+    con = connect_db()
+    try:
+        execute(con, """
+            UPDATE jobs
+            SET message=?
+            WHERE id=? AND status='running'
+        """, (str(message)[:3000], job_id))
+        con.commit()
+    except Exception:
+        con.rollback()
+        logging.exception("Could not update job message %s", job_id)
+    finally:
+        con.close()
+
 
 def complete_job(job_id, message):
     con = connect_db()
-
     try:
         execute(con, """
             UPDATE jobs
@@ -147,23 +138,16 @@ def complete_job(job_id, message):
                 message=?,
                 credential_blob=NULL
             WHERE id=? AND status='running'
-        """, (message, job_id))
-
+        """, (str(message)[:3000], job_id))
         con.commit()
-
     except Exception:
         con.rollback()
         raise
-
     finally:
         con.close()
 
 
-# =====================================
-# الفشل وإرجاع النقاط
-# =====================================
-
-def fail_job_and_refund(job_id):
+def fail_job_and_refund(job_id, reason="فشلت العملية. تمت إعادة الرصيد."):
     con = connect_db()
 
     try:
@@ -174,10 +158,8 @@ def fail_job_and_refund(job_id):
                 WHERE id=?
                 FOR UPDATE
             """, (job_id,)).fetchone()
-
         else:
             con.execute("BEGIN IMMEDIATE")
-
             job = execute(con, """
                 SELECT user_id, charged_credits, refunded
                 FROM jobs
@@ -193,47 +175,45 @@ def fail_job_and_refund(job_id):
                 UPDATE users
                 SET credits=credits+?
                 WHERE id=?
-            """, (
-                job["charged_credits"],
-                job["user_id"]
-            ))
+            """, (job["charged_credits"], job["user_id"]))
 
         execute(con, """
             UPDATE jobs
             SET status='failed',
-                message='فشلت العملية. تمت إعادة الرصيد.',
+                message=?,
                 refunded=1,
                 credential_blob=NULL
             WHERE id=?
-        """, (job_id,))
+        """, (str(reason)[:3000], job_id))
 
         con.commit()
 
     except Exception:
         con.rollback()
         raise
-
     finally:
         con.close()
 
 
-# =====================================
-# تشغيل محرك QUREO
-# =====================================
-
 def process_job(job):
     job_id = job["id"]
+    grade = job.get("grade")
 
     try:
         student_id, student_password = decrypt_credentials(
             job["credential_blob"]
         )
 
-        # استيراد المحرك عند الحاجة
         import qureo
         import solver
 
-        logging.info("Starting job %s", job_id)
+        logging.info(
+            "Starting job %s | grade=%s",
+            job_id,
+            grade or "not-selected"
+        )
+
+        update_job_message(job_id, "جاري الاتصال بمنصة كيرو...")
 
         proxy = os.environ.get("QUREO_PROXY")
 
@@ -244,32 +224,57 @@ def process_job(job):
 
         client.login(student_id, student_password)
 
-        reporter = solver.solve_all_courses(client)
+        update_job_message(job_id, "تم تسجيل الدخول. جاري تحديد الكورسات...")
 
-        message = "اكتملت العملية بنجاح."
+        def report(message):
+            logging.info("Job %s: %s", job_id, message)
+            update_job_message(job_id, message)
 
-        if hasattr(reporter, "stats"):
-            message += " " + str(reporter.stats)
+        # هذه الدالة ستُضاف في تحديث solver.py التالي.
+        reporter = solver.solve_all_courses(
+            client,
+            say=report,
+            grade=grade
+        )
+
+        if reporter is None:
+            raise RuntimeError("محرك الحل لم يرجع تقريرًا.")
+
+        stats = getattr(reporter, "stats", {}) or {}
+        lines = getattr(reporter, "lines", []) or []
+
+        if not stats and lines:
+            last = str(lines[-1])
+            if "مفيش كورسات" in last or "لم يتم العثور" in last:
+                raise RuntimeError(last)
+
+        message = (
+            "اكتملت محاولة التنفيذ.\n"
+            "الفصول المكتملة: %s\n"
+            "الدروس المكتملة: %s\n"
+            "الأسئلة: %s\n"
+            "الأخطاء: %s"
+        ) % (
+            stats.get("chapters_done", 0),
+            stats.get("lectures_done", 0),
+            stats.get("questions", 0),
+            stats.get("errors", 0)
+        )
 
         complete_job(job_id, message)
-
         logging.info("Completed job %s", job_id)
 
-    except Exception:
+    except Exception as exc:
         logging.exception("Job %s failed", job_id)
 
         try:
-            fail_job_and_refund(job_id)
-        except Exception:
-            logging.exception(
-                "Could not refund failed job %s",
-                job_id
+            fail_job_and_refund(
+                job_id,
+                "فشلت العملية: %s — تمت إعادة الرصيد." % str(exc)[:500]
             )
+        except Exception:
+            logging.exception("Could not refund failed job %s", job_id)
 
-
-# =====================================
-# الحلقة الرئيسية
-# =====================================
 
 def main():
     logging.info("QUREO Worker started")
