@@ -1,12 +1,17 @@
 
 import os
 import sqlite3
-import threading
 import uuid
 import html
 import secrets
+import hashlib
+import base64
 from datetime import datetime
 from functools import wraps
+
+import psycopg
+from psycopg.rows import dict_row
+from cryptography.fernet import Fernet, InvalidToken
 
 from flask import (
     Flask, request, redirect, url_for,
@@ -14,15 +19,18 @@ from flask import (
 )
 from werkzeug.security import generate_password_hash, check_password_hash
 
-# =========================
+
+# =====================================
 # إعدادات التطبيق
-# =========================
+# =====================================
 
 app = Flask(__name__)
 
-app.secret_key = os.environ.get("SECRET_KEY")
-if not app.secret_key:
+SECRET_KEY = os.environ.get("SECRET_KEY")
+if not SECRET_KEY:
     raise RuntimeError("يجب ضبط SECRET_KEY في Environment Variables")
+
+app.secret_key = SECRET_KEY
 
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
@@ -31,83 +39,200 @@ app.config.update(
     MAX_CONTENT_LENGTH=2 * 1024 * 1024
 )
 
-DB = os.environ.get("DATABASE_PATH", "qureo.db")
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+DATABASE_PATH = os.environ.get("DATABASE_PATH", "qureo.db")
+
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
-# =========================
+# تشفير بيانات دخول QUREO المحفوظة مؤقتاً للـ Worker
+encryption_key = base64.urlsafe_b64encode(
+    hashlib.sha256(
+        (SECRET_KEY + "|QUREO-JOB-ENCRYPTION").encode()
+    ).digest()
+)
+fernet = Fernet(encryption_key)
+
+
+def encrypt_credentials(student_id, student_password):
+    raw = (student_id + "\n" + student_password).encode()
+    return fernet.encrypt(raw).decode()
+
+
+def decrypt_credentials(blob):
+    raw = fernet.decrypt(blob.encode()).decode()
+    student_id, student_password = raw.split("\n", 1)
+    return student_id, student_password
+
+
+# =====================================
 # قاعدة البيانات
-# =========================
+# =====================================
+
+class Database:
+    def __init__(self):
+        self.is_postgres = bool(DATABASE_URL)
+
+        if self.is_postgres:
+            self.connection = psycopg.connect(
+                DATABASE_URL,
+                row_factory=dict_row,
+                connect_timeout=20
+            )
+        else:
+            self.connection = sqlite3.connect(
+                DATABASE_PATH,
+                timeout=30
+            )
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute("PRAGMA foreign_keys = ON")
+
+    def execute(self, sql, params=()):
+        if self.is_postgres:
+            sql = sql.replace("?", "%s")
+
+        return self.connection.execute(sql, params)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            if exc_type:
+                self.connection.rollback()
+            else:
+                self.connection.commit()
+        finally:
+            self.connection.close()
+
 
 def db():
-    con = sqlite3.connect(DB, timeout=30)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA foreign_keys = ON")
-    return con
+    return Database()
 
 
 def setup():
     with db() as con:
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                password TEXT NOT NULL,
-                credits INTEGER NOT NULL DEFAULT 0,
-                is_admin INTEGER NOT NULL DEFAULT 0,
-                is_active INTEGER NOT NULL DEFAULT 1
-            )
-        """)
+
+        if DATABASE_URL:
+            con.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id BIGSERIAL PRIMARY KEY,
+                    username TEXT UNIQUE NOT NULL,
+                    password TEXT NOT NULL,
+                    credits INTEGER NOT NULL DEFAULT 0,
+                    is_admin INTEGER NOT NULL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 1
+                )
+            """)
+
+            con.execute("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY,
+                    user_id BIGINT REFERENCES users(id),
+                    status TEXT,
+                    message TEXT,
+                    created_at TEXT,
+                    charged_credits INTEGER NOT NULL DEFAULT 0,
+                    refunded INTEGER NOT NULL DEFAULT 0,
+                    credential_blob TEXT
+                )
+            """)
+
+            con.execute("""
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+            """)
+
+            con.execute("""
+                ALTER TABLE jobs
+                ADD COLUMN IF NOT EXISTS charged_credits
+                INTEGER NOT NULL DEFAULT 0
+            """)
+
+            con.execute("""
+                ALTER TABLE jobs
+                ADD COLUMN IF NOT EXISTS refunded
+                INTEGER NOT NULL DEFAULT 0
+            """)
+
+            con.execute("""
+                ALTER TABLE jobs
+                ADD COLUMN IF NOT EXISTS credential_blob TEXT
+            """)
+
+        else:
+            con.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT UNIQUE NOT NULL,
+                    password TEXT NOT NULL,
+                    credits INTEGER NOT NULL DEFAULT 0,
+                    is_admin INTEGER NOT NULL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 1
+                )
+            """)
+
+            con.execute("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY,
+                    user_id INTEGER,
+                    status TEXT,
+                    message TEXT,
+                    created_at TEXT,
+                    charged_credits INTEGER NOT NULL DEFAULT 0,
+                    refunded INTEGER NOT NULL DEFAULT 0,
+                    credential_blob TEXT,
+                    FOREIGN KEY(user_id) REFERENCES users(id)
+                )
+            """)
+
+            con.execute("""
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+            """)
+
+            user_columns = {
+                row["name"] for row in
+                con.execute("PRAGMA table_info(users)").fetchall()
+            }
+
+            if "is_active" not in user_columns:
+                con.execute("""
+                    ALTER TABLE users
+                    ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1
+                """)
+
+            job_columns = {
+                row["name"] for row in
+                con.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+
+            if "charged_credits" not in job_columns:
+                con.execute("""
+                    ALTER TABLE jobs
+                    ADD COLUMN charged_credits INTEGER NOT NULL DEFAULT 0
+                """)
+
+            if "refunded" not in job_columns:
+                con.execute("""
+                    ALTER TABLE jobs
+                    ADD COLUMN refunded INTEGER NOT NULL DEFAULT 0
+                """)
+
+            if "credential_blob" not in job_columns:
+                con.execute("""
+                    ALTER TABLE jobs
+                    ADD COLUMN credential_blob TEXT
+                """)
 
         con.execute("""
-            CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY,
-                user_id INTEGER,
-                status TEXT,
-                message TEXT,
-                created_at TEXT,
-                charged_credits INTEGER NOT NULL DEFAULT 0,
-                refunded INTEGER NOT NULL DEFAULT 0,
-                FOREIGN KEY(user_id) REFERENCES users(id)
-            )
-        """)
-
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )
-        """)
-
-        # ترقية قواعد البيانات القديمة دون حذف بياناتها
-        user_columns = {
-            row["name"] for row in
-            con.execute("PRAGMA table_info(users)").fetchall()
-        }
-
-        if "is_active" not in user_columns:
-            con.execute(
-                "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1"
-            )
-
-        job_columns = {
-            row["name"] for row in
-            con.execute("PRAGMA table_info(jobs)").fetchall()
-        }
-
-        if "charged_credits" not in job_columns:
-            con.execute(
-                "ALTER TABLE jobs ADD COLUMN charged_credits INTEGER NOT NULL DEFAULT 0"
-            )
-
-        if "refunded" not in job_columns:
-            con.execute(
-                "ALTER TABLE jobs ADD COLUMN refunded INTEGER NOT NULL DEFAULT 0"
-            )
-
-        con.execute("""
-            INSERT OR IGNORE INTO settings(key, value)
+            INSERT INTO settings(key, value)
             VALUES ('job_price', '1')
+            ON CONFLICT(key) DO NOTHING
         """)
 
         if ADMIN_PASSWORD:
@@ -129,9 +254,10 @@ def setup():
 
 setup()
 
-# =========================
+
+# =====================================
 # الحماية و CSRF
-# =========================
+# =====================================
 
 def csrf_input():
     token = session.get("csrf_token")
@@ -180,9 +306,9 @@ def esc(value):
     return html.escape(str(value or ""), quote=True)
 
 
-# =========================
+# =====================================
 # واجهة الموقع
-# =========================
+# =====================================
 
 PAGE = """
 <!doctype html>
@@ -194,37 +320,25 @@ PAGE = """
 <style>
 *{box-sizing:border-box}
 body{
-    margin:0;
-    background:#080d19;
-    color:#fff;
-    font-family:Arial,sans-serif;
-    padding:16px;
+    margin:0;background:#080d19;color:#fff;
+    font-family:Arial,sans-serif;padding:16px
 }
 main{max-width:700px;margin:25px auto}
 h1{color:#38d5ff;text-align:center}
 h2,h3{color:#65dcff}
 .card{
-    background:#141e32;
-    border:1px solid #263854;
-    padding:20px;
-    border-radius:16px;
-    margin:14px 0;
-    overflow-wrap:anywhere;
+    background:#141e32;border:1px solid #263854;
+    padding:20px;border-radius:16px;margin:14px 0;
+    overflow-wrap:anywhere
 }
 input,button{
-    width:100%;
-    padding:14px;
-    margin:8px 0;
-    border:0;
-    border-radius:10px;
-    font-size:16px;
+    width:100%;padding:14px;margin:8px 0;
+    border:0;border-radius:10px;font-size:16px
 }
 input{background:#26344e;color:white}
 button{
-    background:#19c5e5;
-    color:#06111c;
-    font-weight:bold;
-    cursor:pointer;
+    background:#19c5e5;color:#06111c;
+    font-weight:bold;cursor:pointer
 }
 button.danger{background:#d94a5b;color:white}
 a{color:#55dfff}
@@ -251,9 +365,9 @@ def page(content):
     return render_template_string(PAGE, content=content)
 
 
-# =========================
+# =====================================
 # الصفحة الرئيسية
-# =========================
+# =====================================
 
 @app.route("/")
 def home():
@@ -271,9 +385,9 @@ def home():
     """)
 
 
-# =========================
+# =====================================
 # إنشاء حساب
-# =========================
+# =====================================
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
@@ -302,7 +416,7 @@ def register():
             flash("تم إنشاء الحساب بنجاح. سجل الدخول.")
             return redirect(url_for("login"))
 
-        except sqlite3.IntegrityError:
+        except (sqlite3.IntegrityError, psycopg.IntegrityError):
             flash("اسم المستخدم مستخدم بالفعل.")
 
     return page("""
@@ -321,9 +435,9 @@ def register():
     """)
 
 
-# =========================
+# =====================================
 # تسجيل الدخول
-# =========================
+# =====================================
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -367,9 +481,9 @@ def login():
     """)
 
 
-# =========================
+# =====================================
 # لوحة الطالب
-# =========================
+# =====================================
 
 @app.route("/dashboard")
 @login_required
@@ -415,15 +529,14 @@ def dashboard():
         <br><br>
         <a href="/logout">تسجيل الخروج</a>
     </div>
-
     <h3>سجل العمليات</h3>
     {items or '<div class="card">لا توجد عمليات حتى الآن.</div>'}
     """)
 
 
-# =========================
+# =====================================
 # سعر العملية
-# =========================
+# =====================================
 
 def get_job_price():
     with db() as con:
@@ -437,9 +550,9 @@ def get_job_price():
         return 1
 
 
-# =========================
-# إنشاء عملية
-# =========================
+# =====================================
+# إنشاء عملية وإضافتها إلى قائمة الانتظار
+# =====================================
 
 @app.route("/new-job", methods=["GET", "POST"])
 @login_required
@@ -459,49 +572,54 @@ def new_job():
         job_id = str(uuid.uuid4())[:8]
         price = get_job_price()
 
-        # خصم الرصيد وإنشاء الطلب في معاملة واحدة
-        with db() as con:
-            con.execute("BEGIN IMMEDIATE")
+        # تُشفّر بيانات QUREO قبل حفظها
+        encrypted_credentials = encrypt_credentials(
+            student_id,
+            student_password
+        )
 
-            user = con.execute(
-                "SELECT credits, is_active FROM users WHERE id=?",
-                (session["user_id"],)
-            ).fetchone()
+        with db() as con:
+            user = con.execute("""
+                SELECT credits, is_active
+                FROM users
+                WHERE id=?
+            """, (session["user_id"],)).fetchone()
 
             if not user or not user["is_active"]:
                 flash("الحساب غير متاح.")
                 return redirect(url_for("login"))
 
-            if user["credits"] < price:
+            # خصم الرصيد بشرط توفره، لمنع الخصم السالب
+            result = con.execute("""
+                UPDATE users
+                SET credits=credits-?
+                WHERE id=? AND credits>=? AND is_active=1
+            """, (
+                price,
+                session["user_id"],
+                price
+            ))
+
+            if result.rowcount != 1:
                 flash("رصيدك غير كافٍ لتنفيذ العملية.")
                 return redirect(url_for("dashboard"))
 
-            con.execute(
-                "UPDATE users SET credits=credits-? WHERE id=?",
-                (price, session["user_id"])
-            )
-
             con.execute("""
                 INSERT INTO jobs
-                (id, user_id, status, message, created_at, charged_credits)
-                VALUES (?, ?, ?, ?, ?, ?)
+                (id, user_id, status, message, created_at,
+                 charged_credits, refunded, credential_blob)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
             """, (
                 job_id,
                 session["user_id"],
                 "queued",
-                "تم استلام الطلب.",
+                "تم استلام الطلب وإضافته إلى قائمة الانتظار.",
                 datetime.utcnow().isoformat(),
-                price
+                price,
+                encrypted_credentials
             ))
 
-        # لا نحفظ كلمة مرور QUREO في قاعدة البيانات
-        threading.Thread(
-            target=run_solver,
-            args=(job_id, student_id, student_password),
-            daemon=True
-        ).start()
-
-        flash("تم إرسال العملية وخصم تكلفتها من رصيدك.")
+        flash("تم استلام العملية وخصم تكلفتها. انتظر بدء التنفيذ.")
         return redirect(url_for("dashboard"))
 
     price = get_job_price()
@@ -516,18 +634,18 @@ def new_job():
                    placeholder="رقم أو كود QUREO" required>
             <input name="student_password" type="password"
                    placeholder="كلمة مرور QUREO" required>
-            <button>بدء العملية</button>
+            <button>إرسال العملية</button>
         </form>
-        <small>لا تشارك بيانات حسابك مع أي شخص.</small>
+        <small>بيانات دخول QUREO تُحفظ مشفرة لتسليمها إلى عامل التنفيذ.</small>
         <br><br>
         <a href="/dashboard">العودة</a>
     </div>
     """)
 
 
-# =========================
-# تحديث حالة العملية واسترداد الرصيد
-# =========================
+# =====================================
+# تحديث حالة العملية
+# =====================================
 
 def update_job(job_id, status, message):
     with db() as con:
@@ -537,80 +655,40 @@ def update_job(job_id, status, message):
         """, (status, message, job_id))
 
 
+# =====================================
+# استرداد الرصيد عند الفشل
+# =====================================
+
 def fail_job_and_refund(job_id):
     with db() as con:
-        con.execute("BEGIN IMMEDIATE")
-
-        job = con.execute(
-            "SELECT user_id, charged_credits, refunded FROM jobs WHERE id=?",
-            (job_id,)
-        ).fetchone()
+        job = con.execute("""
+            SELECT user_id, charged_credits, refunded
+            FROM jobs WHERE id=?
+        """, (job_id,)).fetchone()
 
         if not job:
             return
 
         if not job["refunded"]:
-            con.execute(
-                "UPDATE users SET credits=credits+? WHERE id=?",
-                (job["charged_credits"], job["user_id"])
-            )
+            con.execute("""
+                UPDATE users
+                SET credits=credits+?
+                WHERE id=?
+            """, (job["charged_credits"], job["user_id"]))
 
             con.execute("""
                 UPDATE jobs
                 SET status='failed',
                     message='فشلت العملية. تمت إعادة الرصيد.',
-                    refunded=1
+                    refunded=1,
+                    credential_blob=NULL
                 WHERE id=?
             """, (job_id,))
 
 
-# =========================
-# محرك QUREO
-# =========================
-
-def run_solver(job_id, student_id, student_password):
-    try:
-        import qureo
-        import solver
-
-        update_job(
-            job_id,
-            "running",
-            "جاري تسجيل الدخول إلى QUREO."
-        )
-
-        proxy = os.environ.get("QUREO_PROXY")
-
-        client = qureo.QureoClient(
-            proxy=proxy,
-            timeout=35
-        )
-
-        client.login(student_id, student_password)
-
-        update_job(
-            job_id,
-            "running",
-            "تم تسجيل الدخول. جاري تنفيذ الحل."
-        )
-
-        reporter = solver.solve_all_courses(client)
-
-        details = "اكتملت العملية بنجاح."
-
-        if hasattr(reporter, "stats"):
-            details += " " + str(reporter.stats)
-
-        update_job(job_id, "completed", details)
-
-    except Exception:
-        # لا نعرض تفاصيل الأخطاء الداخلية أو بيانات الحساب
-        fail_job_and_refund(job_id)
-
-
-# =========================
+# =====================================
 # لوحة الإدارة
-# =========================
+# =====================================
 
 @app.route("/admin")
 @admin_required
@@ -702,9 +780,9 @@ def admin():
     """)
 
 
-# =========================
+# =====================================
 # تعديل رصيد مستخدم
-# =========================
+# =====================================
 
 @app.route("/admin/credits", methods=["POST"])
 @admin_required
@@ -723,17 +801,20 @@ def admin_credits():
     with db() as con:
         con.execute("""
             UPDATE users
-            SET credits=MAX(0, credits+?)
+            SET credits=CASE
+                WHEN credits+? < 0 THEN 0
+                ELSE credits+?
+            END
             WHERE id=? AND is_admin=0
-        """, (amount, user_id))
+        """, (amount, amount, user_id))
 
     flash("تم تنفيذ تعديل الرصيد.")
     return redirect(url_for("admin"))
 
 
-# =========================
+# =====================================
 # إيقاف أو تفعيل حساب
-# =========================
+# =====================================
 
 @app.route("/admin/activate", methods=["POST"])
 @admin_required
@@ -760,9 +841,9 @@ def admin_activate():
     return redirect(url_for("admin"))
 
 
-# =========================
+# =====================================
 # تغيير سعر العملية
-# =========================
+# =====================================
 
 @app.route("/admin/price", methods=["POST"])
 @admin_required
@@ -789,9 +870,9 @@ def admin_price():
     return redirect(url_for("admin"))
 
 
-# =========================
+# =====================================
 # تسجيل الخروج
-# =========================
+# =====================================
 
 @app.route("/logout")
 def logout():
@@ -799,9 +880,9 @@ def logout():
     return redirect(url_for("home"))
 
 
-# =========================
+# =====================================
 # تشغيل التطبيق
-# =========================
+# =====================================
 
 if __name__ == "__main__":
     app.run(
