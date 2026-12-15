@@ -1,0 +1,17 @@
+{
+  "login": "https://me-portal.qureo.education/oauth2/password-login",
+  "userinfo": "https://me-portal.qureo.education/oauth2/userinfo",
+  "me": "/api/study/students/me",
+  "courses": "/api/study/students/courses",
+  "course": "/api/study/courses/{course_id}",
+  "section": "/api/study/sections/{section_id}",
+  "chapters": "/api/study/students/sections/{section_id}/chapters",
+  "chapter": "/api/study/chapters/{chapter_id}",
+  "lectures": "/api/study/students/chapters/{chapter_id}/lectures",
+  "lecture": "/api/study/lectures/{lecture_id}",
+  "complete_lecture": "/api/study/students/lectures/{lecture_id}/complete",
+  "test": "/api/study/students/chapters/{chapter_id}/test",
+  "answer_choice": "/api/study/students/test-questions/{question_id}/answer/choice",
+  "answer_description": "/api/study/students/test-questions/{question_id}/answer/description",
+  "test_result": "/api/study/students/chapters/{chapter_id}/test/result"
+}
