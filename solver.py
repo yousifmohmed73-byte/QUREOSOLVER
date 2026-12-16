@@ -1,1373 +1,642 @@
+"""محرك الحل: ينسّق الدخول → تحديد الصف → الكورسات → الفصول → الدروس → الأنشطة → الأسئلة.
 
-# -*- coding: utf-8 -*-
+قاعدة أساسية: لا نخمّن الصف. لو الإشارات غير مؤكدة نتوقف برسالة واضحة
+(بدلًا من حل صف غلط). كل خطوة تبعت حدث تقدم حقيقي للواجهة.
 """
-solver.py — محرك الحل الحقيقي (v4).
+from __future__ import annotations
 
-الفكرة اللي المنصة شغالة بيها:
-  • الدرس بيتحمّل من /api/study/lectures/{id} وجواه كل الأسئلة والإجابات
-    الصح (model_answer) — يعني مفيش تخمين ولا AI مطلوب.
-  • التصحيح نفسه بيحصل في المتصفح، والسيرفر بيسجل إن الدرس خلص عن طريق
-    PUT /students/lectures/{id}/complete.
-  • اختبار الفصل (test / review) ليه مساراته الخاصة، وردّه بيرجّع
-    نتيجة كل سؤال (complete.result.choiceResults / descriptionResults)
-    وجوّاها correct: true/false.
-
-قواعد النسخة دي:
-  1) مفيش إجابة بتتبعت بالتخمين.
-  2) payload واحد بس لكل طلب.
-  3) مفيش إعادة محاولة على نفس السؤال لو الإجابة طلعت غلط.
-  4) الفصل ما يتعلّمش خلص غير لما الإنجاز يتأكد من المنصة.
-  5) استكمال الفصل بيتوقف لو درس مقفول أو المنصة رفضت الترتيب.
-"""
-
+import re
 import time
+from typing import Callable
 
-import qureo
-import answer_engine
+from answer_engine import AnswerEngine, normalize_text
+from config import GRADE_MAP_FILE, load_json
+from qureo import (
+    Blocked, EmbedNotFound, LoginFailed, NotConfigured, QureoClient, QureoError,
+    SessionExpired, ShapeError, _flatten_text, _pick,
+)
 
-MAX_LOG = 400
+STAGES = {
+    "login": "جاري تسجيل الدخول",
+    "profile": "جاري قراءة بيانات الحساب",
+    "grade": "جاري تحديد الصف",
+    "courses": "جاري قراءة الكورسات",
+    "solving": "جاري حل الفصول والدروس",
+    "questions": "جاري معالجة الأسئلة",
+    "done": "اكتملت العملية",
+    "error": "حدث خطأ",
+}
 
-# ---- حالات الدرس
-L_OK = "ok"
-L_SKIPPED = "skipped"
-L_LOCKED = "locked"
-L_BLOCKED = "blocked"
-L_FAILED = "failed"
-L_UNCONFIRMED = "unconfirmed"
+GRADE_LABELS = {"1": "أولى ثانوي", "2": "ثانية ثانوي"}
 
-# ---- حالات الفصل
-C_DONE = "done"
-C_LECTURES = "lectures"
-C_PARTIAL = "partial"
-C_FAILED = "failed"
-C_EMPTY = "empty"
+GRADE_PATTERNS = {
+    "1": [
+        r"أول[ىي]\s*ثانو", r"الاول\s*الثانوي", r"الصف\s*الاول\s*الثانوي",
+        r"first\s*(secondary|year)", r"grade\s*10\b", r"\bg10\b", r"10th\s*grade",
+        r"year\s*10\b", r"sec\s*1\b", r"secondary\s*1\b",
+    ],
+    "2": [
+        r"ثاني[هة]?\s*ثانو", r"الصف\s*الثاني\s*الثانوي",
+        r"second\s*(secondary|year)", r"grade\s*11\b", r"\bg11\b", r"11th\s*grade",
+        r"year\s*11\b", r"sec\s*2\b", r"secondary\s*2\b",
+    ],
+}
 
-LECTURE_LABEL = {
-    L_OK: "تمام",
-    L_SKIPPED: "كان خلص",
-    L_LOCKED: "مش مفتوح",
-    L_BLOCKED: "متوقف",
-    L_FAILED: "فشل",
-    L_UNCONFIRMED: "مش متأكد",
+NUMERIC_GRADE_MAP = {
+    "10": "1", "1": "1", "9": "1",
+    "11": "2", "2": "2", "12": "2",
 }
 
 
-class Reporter:
-    """بيقفّل الرسائل ويرجع تقرير في الآخر."""
-
-    def __init__(self, say=None, verbose=True):
-        self.say = say or (lambda *a, **k: None)
-        self.verbose = verbose
-        self.lines = []
-        self.stats = {
-            "chapters_done": 0,
-            "chapters_skipped": 0,
-            "chapters_partial": 0,
-            "chapters_failed": 0,
-            "lectures_done": 0,
-            "lectures_skipped": 0,
-            "lectures_failed": 0,
-            "lectures_locked": 0,
-            "lectures_unconfirmed": 0,
-            "questions": 0,
-            "tests_done": 0,
-            "test_answered": 0,
-            "test_correct": 0,
-            "test_wrong": 0,
-            "test_skipped": 0,
-            "errors": 0,
-        }
-
-    def log(self, msg):
-        self.lines.append(msg)
-        if len(self.lines) > MAX_LOG:
-            self.lines = self.lines[-MAX_LOG:]
-        if self.verbose:
-            try:
-                self.say(msg)
-            except Exception:
-                pass
-
-    def bump(self, key, n=1):
-        self.stats[key] = self.stats.get(key, 0) + n
-
-    def text(self):
-        return "\n".join(self.lines[-40:])
-
-
-def _list_of_dicts(payload, *keys):
-    if isinstance(payload, list):
-        return [x for x in payload if isinstance(x, dict)]
-
-    if isinstance(payload, dict):
-        for k in keys:
-            v = payload.get(k)
-
-            if isinstance(v, list):
-                return [x for x in v if isinstance(x, dict)]
-
-            if isinstance(v, dict):
-                found = _list_of_dicts(v, *keys)
-                if found:
-                    return found
-
-    return []
-
-
-def _sid(v):
-    return None if v is None else str(v)
-
-
-# ------------------------------------------------------------------ chapters
-
-def pick_course(client, course_id=None):
-    courses = _list_of_dicts(client.courses(), "courses")
-
-    if not courses:
-        raise RuntimeError("مفيش كورسات متاحة للحساب ده")
-
-    if course_id:
-        for c in courses:
-            if str(c.get("id")) == str(course_id):
-                return c
-
-        raise RuntimeError(
-            "الكورس %s مش موجود في حساب الطالب" % course_id
-        )
-
-    return courses[0]
-
-
-def list_chapters(client, course):
-    course_id = course.get("id")
-    detail = client.course(course_id) or {}
-    basic = (detail.get("basic_section") or {})
-    section_id = basic.get("id")
-
-    if section_id is None:
-        raise RuntimeError(
-            "مفيش قسم أساسي للكورس %s" % course_id
-        )
-
-    meta = {}
-
-    for ch in _list_of_dicts(
-        client.section(section_id), "chapters"
-    ):
-        meta[ch.get("id")] = ch
-
-    progress = {
-        p.get("chapter_id"): p
-        for p in _list_of_dicts(client.chapters(section_id))
-    }
-
-    chapters = []
-
-    for cid, m in meta.items():
-        p = progress.get(cid) or {}
-
-        chapters.append({
-            "id": cid,
-            "name": m.get("name") or "",
-            "seq": m.get("seq") or 0,
-            "question_count": m.get("question_count") or 0,
-            "completed_at": p.get("completed_at"),
-            "best_correct_count": p.get("best_correct_count") or 0,
-            "started": bool(p.get("started_at")),
-        })
-
-    chapters.sort(
-        key=lambda c: (
-            c.get("seq") or 0,
-            str(c.get("id"))
-        )
-    )
-
-    return section_id, chapters
-
-
-def _chapter_completed(client, section_id, chapter_id):
-    """المنصة نفسها بتقول الفصل ده مخلص؟"""
-
-    if section_id is None:
-        return False
-
-    try:
-        rows = _list_of_dicts(client.chapters(section_id))
-    except Exception:
-        return False
-
-    for row in rows:
-        if _sid(row.get("chapter_id")) == _sid(chapter_id):
-            return bool(row.get("completed_at"))
-
-    return False
-
-
-def _progress(client, chapter_id):
-    """{lecture_id: صف التقدّم} من المنصة."""
-
-    out = {}
-
-    for row in _list_of_dicts(client.lectures(chapter_id)):
-        lid = (
-            row.get("lecture_id")
-            or (row.get("lecture") or {}).get("id")
-            or row.get("id")
-        )
-
-        if lid is not None:
-            out[_sid(lid)] = row
-
-    return out
-
-
-def chapter_is_done(client, ch):
-    """الفصل خلص فعلاً؟"""
-
-    if ch.get("completed_at"):
-        return True
-
-    try:
-        prog = _progress(client, ch["id"])
-    except Exception:
-        return False
-
-    if not prog:
-        return False
-
-    return all(
-        row.get("completed_at")
-        for row in prog.values()
-    )
-
-
-# ------------------------------------------------------------------ lectures
-
-def solve_lecture(client, lecture_id, rep, delay=0.8):
-    """يحل درس واحد."""
-
-    data = client.lecture(lecture_id)
-    questions = qureo.extract_questions(data)
-    title = (
-        (data.get("lecture") or {}).get("title")
-        or str(lecture_id)
-    )
-
-    try:
-        client.start_lecture(lecture_id)
-    except qureo.NetworkError:
-        raise
-    except Exception:
-        pass
-
-    if questions:
-        rep.bump("questions", len(questions))
-
-    try:
-        r = client.complete_lecture(lecture_id)
-
-    except qureo.NetworkError:
-        raise
-
-    except qureo.NotFound:
-        return L_LOCKED, len(questions)
-
-    except qureo.ApiError as e:
-        if e.flag("last_lecture_not_completed"):
-            return L_BLOCKED, len(questions)
-
-        rep.log(
-            "   ⚠️ درس %s: المنصة رفضت الإنهاء (HTTP %s)"
-            % (title, e.status)
-        )
-
-        return L_FAILED, len(questions)
-
-    if r.status_code >= 400:
-        return L_FAILED, len(questions)
-
-    rep.log(
-        "   ✅ درس: %s (%s سؤال)"
-        % (title, len(questions))
-    )
-
-    if delay:
-        time.sleep(delay)
-
-    return L_OK, len(questions)
-
-
-def solve_chapter(client, ch, rep, delay=0.8):
-    """يحل فصل: كل دروسه + اختباره."""
-
-    cid = ch["id"]
-    lectures = _list_of_dicts(
-        client.chapter(cid), "lectures"
-    )
-
-    if not lectures:
-        rep.log(
-            "   ⚠️ فصل %s مفيش فيه دروس"
-            % (ch.get("name") or cid)
-        )
-        return C_EMPTY
-
-    try:
-        before = _progress(client, cid)
-    except Exception:
-        before = {}
-
-    order = sorted(
-        lectures,
-        key=lambda x: (x.get("seq") or 0)
-    )
-
-    all_ids = [
-        _sid(l.get("id"))
-        for l in order
-    ]
-
-    status = {}
-    stop_chain = False
-
-    for lec in order:
-        lid = _sid(lec.get("id"))
-        row = before.get(lid) or {}
-
-        if row.get("completed_at"):
-            status[lid] = L_SKIPPED
-            rep.bump("lectures_skipped")
-            continue
-
-        if stop_chain:
-            status[lid] = L_BLOCKED
-            continue
-
-        try:
-            st, _n = solve_lecture(
-                client,
-                lec.get("id"),
-                rep,
-                delay=delay
-            )
-
-        except (
-            qureo.NetworkError,
-            qureo.LoginFailed,
-            qureo.PlatformBlocked
-        ):
-            raise
-
-        except qureo.NotFound:
-            st = L_LOCKED
-
-        except Exception as e:
-            rep.bump("errors")
-            rep.log(
-                "   ⚠️ درس %s فشل: %s"
-                % (lid, str(e)[:120])
-            )
-            st = L_FAILED
-
-        status[lid] = st
-
-        if st in (L_LOCKED, L_BLOCKED):
-            stop_chain = True
-            rep.log(
-                "   ⛔ وقفت باقي دروس الفصل "
-                "(ترتيب الدروس مكسور)"
-            )
-
-    # ---- تأكيد حقيقي من المنصة
-    try:
-        after = _progress(client, cid)
-    except Exception:
-        after = {}
-
-    done_ids = {
-        lid
-        for lid, row in after.items()
-        if row.get("completed_at")
-    }
-
-    missing = [
-        lid
-        for lid in all_ids
-        if lid not in done_ids
-    ]
-
-    for lid in all_ids:
-        st = status.get(lid)
-
-        if lid in done_ids:
-            if st == L_OK:
-                rep.bump("lectures_done")
-        else:
-            if st == L_OK:
-                rep.bump("lectures_unconfirmed")
-                rep.log(
-                    "   ❓ درس %s: المنصة ما سجّلتوش خلص"
-                    % lid
-                )
-
-            elif st == L_LOCKED:
-                rep.bump("lectures_locked")
-
-            elif st in (L_FAILED, L_BLOCKED):
-                rep.bump("lectures_failed")
-
-    # ---- اختبار الفصل
-    test_state = None
-
-    if missing:
-        rep.log(
-            "   ⏸️ اختبار الفصل متأجل (%s درس ناقص)"
-            % len(missing)
-        )
-
-        test_state = {
-            "available": False,
-            "reason": "lectures_missing"
-        }
-
-    else:
-        try:
-            test_state = solve_test(
-                client,
-                cid,
-                rep,
-                delay=delay
-            )
-
-        except qureo.NotFound:
-            test_state = {
-                "available": False,
-                "reason": "no_test"
-            }
-
-        except qureo.ApiError as e:
-            rep.log(
-                "   ℹ️ اختبار الفصل مرفوض (HTTP %s)"
-                % e.status
-            )
-
-            test_state = {
-                "available": False,
-                "reason": "rejected",
-                "status": e.status
-            }
-
-        except (
-            qureo.NetworkError,
-            qureo.LoginFailed,
-            qureo.PlatformBlocked
-        ):
-            raise
-
-        except Exception as e:
-            rep.bump("errors")
-            rep.log(
-                "   ℹ️ اختبار الفصل متخطّي (%s)"
-                % str(e)[:100]
-            )
-
-            test_state = {
-                "available": False,
-                "reason": "error"
-            }
-
-    # ---- حكم الفصل
-    if missing:
-        if len(missing) == len(all_ids):
-            return C_FAILED
-
-        return C_PARTIAL
-
-    if not test_state or not test_state.get("available"):
-        return C_LECTURES
-
-    if test_state.get("complete") is True:
-        return C_DONE
-
-    if test_state.get("answered"):
-        return C_LECTURES
-
-    return C_LECTURES
-
-
-# ------------------------------------------------------------------ chapter test
-
-def _test_questions(payload):
-    """بيطلع أسئلة الاختبار من رد المنصة بأي شكل جوا."""
-
-    return _list_of_dicts(
-        payload,
-        "questions",
-        "test_questions",
-        "review_questions",
-        "items"
-    )
-
-
-def _qid(q):
-    return (
-        q.get("id")
-        or q.get("question_id")
-        or (q.get("question") or {}).get("id")
-    )
-
-
-def _question_kind(q):
-    if q.get("choices"):
-        return "choice"
-
-    if (
-        q.get("codes")
-        or q.get("descriptions")
-        or q.get("editor_type")
-    ):
-        return "description"
-
-    t = (
-        q.get("question_type")
-        or q.get("type")
-        or (q.get("question") or {}).get("type")
-        or ""
-    ).lower()
-
-    if "choice" in t:
-        return "choice"
-
-    if "desc" in t or "code" in t:
-        return "description"
-
-    return "unknown"
-
-
-def _model_answer_of(q):
-    for key in ("codes", "descriptions"):
-        for item in (q.get(key) or []):
-            ans = (item.get("model_answer") or "").strip()
-
-            if ans:
-                return ans, item.get("lang") or "python"
-
-    return "", None
-
-
-def _choices_of(q):
-    out = []
-
-    for c in (q.get("choices") or []):
-        inner = c.get("choice") or {}
-        cid = c.get("id") or inner.get("id")
-
-        if cid is None:
-            continue
-
-        content = (
-            c.get("content")
-            or inner.get("content")
-            or ""
-        )
-
-        out.append({
-            "id": cid,
-            "content": content,
-            "raw": c
-        })
-
-    return out
-
-
-def _known_choice_id(q):
-    """الإجابة الصح لو المنصة باعتها مع السؤال."""
-
-    for c in (q.get("choices") or []):
-        inner = c.get("choice") or {}
-
-        if (
-            c.get("correct") is True
-            or c.get("is_correct") is True
-            or inner.get("correct") is True
-        ):
-            return c.get("id") or inner.get("id")
-
-    for key in (
-        "correct_choice_id",
-        "answer_choice_id",
-        "choice_id"
-    ):
-        if q.get(key) is not None:
-            return q.get(key)
-
-    ans = q.get("answer") or q.get("model_answer")
-
-    if ans is not None:
-        target = str(ans).strip().lower()
-
-        for ch in _choices_of(q):
-            if str(ch["content"]).strip().lower() == target:
-                return ch["id"]
-
+class GradeUndetermined(QureoError):
+    kind = "grade_undetermined"
+
+
+class SolverStopped(QureoError):
+    kind = "stopped"
+
+
+def _norm_grade_value(v) -> str | None:
+    if v is None or isinstance(v, bool):
+        return None
+    s = str(v).strip()
+    if not s:
+        return None
+    if s in NUMERIC_GRADE_MAP:
+        return NUMERIC_GRADE_MAP[s]
+    low = normalize_text(s)
+    for g, patterns in GRADE_PATTERNS.items():
+        if any(re.search(p, low, re.IGNORECASE) for p in patterns):
+            return g
     return None
 
 
-def _qtext(q):
-    """نص السؤال من غير وسوم المنصة."""
+class GradeResolver:
+    """يحدد صف الكورس من بيانات حقيقية فقط، بترتيب ثقة تنازلي."""
 
-    return qureo.clean_text(
-        q.get("text")
-        or q.get("content")
-        or q.get("body")
-        or (q.get("question") or {}).get("text")
-        or ""
-    )
+    def __init__(self, grade_map: dict | None = None):
+        gm = grade_map or load_json(GRADE_MAP_FILE, {}) or {}
+        self.map_by_id: dict[str, str] = {
+            str(k): str(v) for k, v in (gm.get("by_id") or {}).items()
+        }
+        self.map_by_title: dict[str, str] = {
+            normalize_text(k): str(v)
+            for k, v in (gm.get("by_title") or {}).items()
+        }
 
+    def from_course(self, course: dict) -> tuple[str | None, str]:
+        cid = str(course.get("id") or "")
+        if cid and cid in self.map_by_id:
+            return self.map_by_id[cid], "grade_map:id"
 
-def _choice_content(q, cid):
-    """نص الاختيار اللي بعتناه."""
+        title = normalize_text(course.get("title", ""))
+        if title and title in self.map_by_title:
+            return self.map_by_title[title], "grade_map:title"
 
-    for ch in _choices_of(q):
-        if _sid(ch["id"]) == _sid(cid):
-            return str(ch["content"]).strip()
+        raw = course.get("raw") or {}
 
-    return ""
-
-
-def _engine_choice_id(q, context=""):
-    """محرك الإجابات — بس لو نص الإجابة طابق اختيار."""
-
-    text = _qtext(q)
-
-    if not text:
-        return None
-
-    ans = answer_engine.answer(
-        text,
-        context=context
-    )
-
-    if not ans:
-        return None
-
-    target = str(ans).strip().lower()
-
-    for ch in _choices_of(q):
-        if str(ch["content"]).strip().lower() == target:
-            return ch["id"]
-
-    return None
-
-
-def _verdict(resp, qid):
-    """هل الإجابة صح؟ من رد المنصة نفسها."""
-
-    if not isinstance(resp, dict):
-        return None
-
-    blocks = []
-    comp = resp.get("complete")
-
-    if isinstance(comp, dict):
-        blocks.append(comp)
-
-        if isinstance(comp.get("result"), dict):
-            blocks.append(comp["result"])
-
-    if isinstance(resp.get("result"), dict):
-        blocks.append(resp["result"])
-
-    blocks.append(resp)
-
-    for block in blocks:
         for key in (
-            "choiceResults",
-            "descriptionResults",
-            "choice_results",
-            "description_results"
+            "grade", "grade_id", "gradeId", "grade_name", "gradeName",
+            "level", "level_id", "levelId", "year", "year_id",
+            "class", "class_id",
         ):
-            for item in (block.get(key) or []):
-                if not isinstance(item, dict):
-                    continue
+            if isinstance(raw, dict) and key in raw:
+                g = _norm_grade_value(raw.get(key))
+                if g:
+                    return g, f"field:{key}"
 
-                iid = item.get(
-                    "questionId",
-                    item.get("question_id")
-                )
+        text = _flatten_text(raw)
+        low = normalize_text(text)
 
-                if (
-                    iid is not None
-                    and qid is not None
-                    and _sid(iid) != _sid(qid)
-                ):
-                    continue
+        for g, patterns in GRADE_PATTERNS.items():
+            if any(re.search(p, low, re.IGNORECASE) for p in patterns):
+                return g, "text_match"
 
-                if isinstance(item.get("correct"), bool):
-                    return item["correct"]
+        return None, ""
 
-        if isinstance(block.get("correct"), bool):
-            return block["correct"]
+    def from_detail(self, detail: dict) -> tuple[str | None, str]:
+        if not isinstance(detail, dict):
+            return None, ""
 
-    return None
+        for key in (
+            "grade", "grade_id", "gradeId", "grade_name",
+            "gradeName", "level", "level_id",
+        ):
+            if key in detail:
+                g = _norm_grade_value(detail.get(key))
+                if g:
+                    return g, f"detail:{key}"
+
+        low = normalize_text(_flatten_text(detail))
+
+        for g, patterns in GRADE_PATTERNS.items():
+            if any(re.search(p, low, re.IGNORECASE) for p in patterns):
+                return g, "detail:text_match"
+
+        return None, ""
 
 
-def solve_test(
-    client,
-    chapter_id,
-    rep,
-    delay=0.6,
-    review=False,
-    allow_engine=True
-):
-    """يحل اختبار الفصل من غير أي تخمين."""
+class Solver:
+    def __init__(
+        self,
+        client: QureoClient,
+        engine: AnswerEngine,
+        grade: str,
+        emit: Callable[..., None],
+        should_stop: Callable[[], bool] | None = None,
+        *,
+        max_activities: int = 3000,
+        max_seconds: int = 2700,
+    ):
+        self.client = client
+        self.engine = engine
+        self.grade = str(grade)
+        self.emit = emit
+        self.should_stop = should_stop or (lambda: False)
+        self.max_activities = max_activities
+        self.max_seconds = max_seconds
+        self.resolver = GradeResolver()
 
-    out = {
-        "available": False,
-        "answered": 0,
-        "correct": 0,
-        "wrong": 0,
-        "skipped": 0,
-        "unconfirmed": 0,
-        "complete": False
-    }
+        self.stats = {
+            "grade": self.grade,
+            "grade_label": GRADE_LABELS.get(self.grade, self.grade),
+            "courses_total": 0,
+            "courses_matched": 0,
+            "courses_solved": 0,
+            "chapters": 0,
+            "lessons": 0,
+            "activities_total": 0,
+            "activities_completed": 0,
+            "activities_solved": 0,
+            "activities_skipped": 0,
+            "activities_failed": 0,
+            "questions_total": 0,
+            "questions_solved": 0,
+            "needs_answer": 0,
+            "errors": [],
+        }
 
-    payload = client.test_status(chapter_id)
-    questions = _test_questions(payload)
+        self._started = 0.0
 
-    if not questions:
-        r = client.start_test(chapter_id)
+    # ------------------------------------------------------------------
+    def _check_stop(self) -> None:
+        if self.should_stop():
+            raise SolverStopped("تم إيقاف العملية بناءً على طلبك.")
 
-        if r.status_code >= 400:
-            try:
-                data = r.json() or {}
-            except Exception:
-                data = {}
+        if self._started and time.time() - self._started > self.max_seconds:
+            raise SolverStopped("توقف تلقائي: تجاوزت العملية الحد الزمني المسموح.")
 
-            if data.get("last_lecture_not_completed"):
-                rep.log(
-                    "   ⏸️ الاختبار مش متاح: "
-                    "فيه دروس لسه ما خلصتش"
-                )
-                return out
+        if self.stats["activities_total"] >= self.max_activities:
+            raise SolverStopped("توقف تلقائي: تجاوز عدد الأنشطة الحد المسموح.")
 
-            rep.log(
-                "   ℹ️ اختبار الفصل مش متاح (HTTP %s)"
-                % r.status_code
-            )
-            return out
+    def _pct(self, base: int, span: int, done: int, total: int) -> int:
+        if total <= 0:
+            return base
+        return min(base + int(span * done / total), base + span)
 
-        payload = client.test_status(chapter_id)
-        questions = _test_questions(payload)
+    # ------------------------------------------------------------------
+    def run(self, student_code: str, password: str) -> dict:
+        self._started = time.time()
 
-    if not questions:
-        rep.log(
-            "   ℹ️ مفيش أسئلة في اختبار الفصل — متخطّي"
-        )
-        return out
+        # 1) الدخول
+        self.emit("login", "جاري تسجيل الدخول بحساب الطالب...", 5)
+        account = self.client.login(student_code, password)
 
-    out["available"] = True
-    context = "chapter %s" % chapter_id
-    stop = False
+        # 2) بيانات الحساب
+        self.emit("profile", "جاري قراءة بيانات الحساب...", 10)
+        user = account.get("user") or {}
 
-    for q in questions:
-        if stop:
-            break
+        if user.get("name"):
+            self.emit("profile", f"تم الدخول: {user['name']}", 12)
+        else:
+            self.emit("profile", "تم الدخول بنجاح.", 12)
 
-        qid = _qid(q)
-
-        if qid is None:
-            continue
-
-        kind = _question_kind(q)
-        qtext = _qtext(q)
-        sent_answer = ""
-        from_engine = False
+        # 3) الكورسات
+        self.emit("courses", "جاري قراءة الكورسات المتاحة...", 15)
 
         try:
-            if kind == "choice":
-                cid = _known_choice_id(q)
+            courses = self.client.get_courses()
+        except ShapeError:
+            raise
 
-                if cid is None and allow_engine:
-                    cid = _engine_choice_id(q, context)
-                    from_engine = cid is not None
+        self.stats["courses_total"] = len(courses)
 
-                if cid is None:
-                    out["skipped"] += 1
-                    rep.bump("test_skipped")
-                    continue
+        self.emit(
+            "courses",
+            f"تم العثور على {len(courses)} كورس في الحساب.",
+            20,
+            payload={
+                "courses": [
+                    {"id": c["id"], "title": c["title"]}
+                    for c in courses[:50]
+                ]
+            },
+        )
 
-                sent_answer = _choice_content(q, cid)
+        # 4) تحديد الصف من بيانات حقيقية
+        self.emit(
+            "grade",
+            f"جاري تحديد الصف: {GRADE_LABELS.get(self.grade, self.grade)}",
+            22,
+        )
 
-                resp = client.answer_choice(
-                    qid,
-                    cid,
-                    review=review
-                )
+        matched = []
+        undetermined = []
+        evidence = []
+
+        for c in courses:
+            g, how = self.resolver.from_course(c)
+
+            if not g:
+                try:
+                    detail, _ = self.client.get_course_detail(c)
+                    g, how = self.resolver.from_detail(
+                        detail if isinstance(detail, dict) else {}
+                    )
+                except QureoError:
+                    g, how = None, ""
+
+            if g == self.grade:
+                matched.append(c)
+                evidence.append({
+                    "course": c["title"],
+                    "how": how,
+                })
+
+            elif g is None:
+                undetermined.append(c["title"])
 
             else:
-                code, _lang = _model_answer_of(q)
+                evidence.append({
+                    "course": c["title"],
+                    "how": how,
+                    "grade": g,
+                })
 
-                if not code and allow_engine:
-                    code = answer_engine.answer(
-                        qtext,
-                        context=context
-                    )
-                    from_engine = bool(code)
-
-                if not code:
-                    out["skipped"] += 1
-                    rep.bump("test_skipped")
-                    continue
-
-                sent_answer = code
-
-                resp = client.answer_description(
-                    qid,
-                    code,
-                    review=review
+        if not matched:
+            if undetermined and len(undetermined) == len(courses):
+                raise GradeUndetermined(
+                    "تعذّر تحديد الصف بشكل مؤكد: لا يوجد في بيانات أي كورس "
+                    "إشارة واضحة للصف (grade/level/year) ولا مطابقة في الاسم. "
+                    "تم إيقاف العملية بدل حل صف خاطئ. "
+                    "أضف الكورس في data/grade_map.json "
+                    "(by_id أو by_title) ثم أعد المحاولة."
                 )
 
-        except qureo.ApiError as e:
-            if e.flag("already_answered"):
-                out["skipped"] += 1
-                rep.bump("test_skipped")
-                continue
-
-            if (
-                e.flag("prev_question_not_answered")
-                or e.flag("test_not_started")
-            ):
-                rep.log(
-                    "   ⛔ الاختبار وقف: المنصة مش راضية تكمل (%s)"
-                    % (e.body or e.status)
-                )
-                stop = True
-                continue
-
-            if e.flag("invalid_question_type"):
-                out["skipped"] += 1
-                rep.bump("test_skipped")
-                continue
-
-            rep.bump("errors")
-            rep.log(
-                "   ⚠️ سؤال %s: المنصة رفضت (HTTP %s)"
-                % (qid, e.status)
+            raise GradeUndetermined(
+                f"لا توجد كورسات مرتبطة بـ"
+                f"{GRADE_LABELS.get(self.grade, self.grade)} في هذا الحساب."
             )
-            stop = True
-            continue
 
-        except qureo.NotFound:
-            out["skipped"] += 1
-            rep.bump("test_skipped")
-            continue
+        self.stats["courses_matched"] = len(matched)
 
-        except (
-            qureo.NetworkError,
-            qureo.LoginFailed,
-            qureo.PlatformBlocked
-        ):
-            raise
+        self.emit(
+            "grade",
+            f"تم تحديد {len(matched)} كورس للصف المطلوب.",
+            25,
+            payload={"evidence": evidence[:20]},
+        )
 
-        # ---- الحكم من رد المنصة
-        verdict = _verdict(resp, qid)
+        # 5) الحل
+        total_courses = len(matched)
 
-        out["answered"] += 1
-        rep.bump("test_answered")
+        for idx, course in enumerate(matched, start=1):
+            self._solve_course(course, idx, total_courses)
 
-        if verdict is True:
-            out["correct"] += 1
-            rep.bump("test_correct")
+        # 6) النهاية
+        solved = self.stats["activities_solved"]
 
-            if from_engine and qtext and sent_answer:
+        if solved == 0:
+            reason = "لم يتم حل أي نشاط فعليًا"
+
+            if self.stats["needs_answer"]:
+                reason += (
+                    f" — {self.stats['needs_answer']} سؤال يحتاج إجابة "
+                    "في البنك (data/answers.json)"
+                )
+
+            raise QureoError(f"فشلت العملية: {reason}.")
+
+        if self.stats["courses_solved"] == 0:
+            raise QureoError("فشلت العملية: لم يكتمل أي كورس بالكامل.")
+
+        return self.stats
+
+    # ------------------------------------------------------------------
+    def _solve_course(self, course: dict, idx: int, total_courses: int) -> None:
+        self._check_stop()
+
+        title = course["title"]
+        name = f"الكورس: {title}"
+
+        self.emit(
+            "solving",
+            f"[{idx}/{total_courses}] بدء {name}",
+            payload={"course_id": course["id"]},
+        )
+
+        course_failed = False
+        course_progress = 0
+
+        try:
+            chapters = self.client.get_chapters(course)
+
+        except QureoError as exc:
+            course_failed = True
+
+            # التعديل: الاحتفاظ بالتفاصيل التشخيصية للخطأ
+            error_detail = getattr(exc, "detail", None) or ""
+
+            self.stats["errors"].append({
+                "course": title,
+                "error": str(exc),
+                "detail": error_detail,
+            })
+
+            message = f"تعذّر قراءة فصول {name}: {exc}"
+
+            if error_detail:
+                message += f" — التفاصيل: {error_detail}"
+
+            self.emit(
+                "solving",
+                message,
+                level="warn",
+                payload={
+                    "course": title,
+                    "error": str(exc),
+                    "detail": error_detail,
+                },
+            )
+            return
+
+        self.stats["chapters"] += len(chapters)
+
+        for ch_i, chapter in enumerate(chapters, start=1):
+            self._check_stop()
+
+            pct = self._pct(
+                25,
+                60,
+                course_progress + ch_i - 1,
+                max(len(chapters) * total_courses, 1),
+            )
+
+            self.emit(
+                "solving",
+                f"{name} — فصل {ch_i}/{len(chapters)}: {chapter['title']}",
+                pct,
+            )
+
+            try:
+                lessons = self.client.get_lessons(chapter)
+
+            except QureoError as exc:
+                self.stats["errors"].append({
+                    "course": title,
+                    "chapter": chapter["title"],
+                    "error": str(exc),
+                })
+
+                self.emit(
+                    "solving",
+                    f"تعذّر قراءة دروس «{chapter['title']}»: {exc}",
+                    level="warn",
+                )
+                continue
+
+            self.stats["lessons"] += len(lessons)
+
+            for lesson in lessons:
+                self._check_stop()
+
                 try:
-                    answer_engine.remember(
-                        qtext,
-                        sent_answer
+                    activities = self.client.get_activities(lesson)
+
+                except QureoError as exc:
+                    self.stats["errors"].append({
+                        "course": title,
+                        "chapter": chapter["title"],
+                        "lesson": lesson["title"],
+                        "error": str(exc),
+                    })
+
+                    self.emit(
+                        "solving",
+                        f"تعذّر قراءة أنشطة «{lesson['title']}»: {exc}",
+                        level="warn",
                     )
-                except Exception:
-                    pass
-
-        elif verdict is False:
-            out["wrong"] += 1
-            rep.bump("test_wrong")
-            rep.log(
-                "   ❌ سؤال %s: الإجابة غلط (مش هنعيدها)"
-                % qid
-            )
-
-        else:
-            out["unconfirmed"] += 1
-            rep.log(
-                "   ❓ سؤال %s: مفيش حكم واضح من المنصة"
-                % qid
-            )
-
-        if delay:
-            time.sleep(delay)
-
-    # ---- تأكيد النتيجة النهائية
-    if out["answered"]:
-        try:
-            res = client.test_result(chapter_id)
-
-            data = (
-                (res or {}).get("result")
-                if isinstance(res, dict)
-                else None
-            )
-
-            if isinstance(data, dict):
-                if isinstance(data.get("correct_count"), int):
-                    out["correct"] = data["correct_count"]
-
-                if data.get("completed_at"):
-                    out["complete"] = True
-
-        except (qureo.NotFound, qureo.ApiError):
-            pass
-
-        except (
-            qureo.NetworkError,
-            qureo.LoginFailed,
-            qureo.PlatformBlocked
-        ):
-            raise
-
-        except Exception:
-            pass
-
-    if (
-        out["correct"]
-        and not out["wrong"]
-        and out["answered"]
-    ):
-        out["complete"] = True
-
-    if out["answered"]:
-        rep.bump("tests_done")
-        rep.log(
-            "   🧪 اختبار الفصل: %s اتبعتوا / %s صح / "
-            "%s غلط / %s متخطّي"
-            % (
-                out["answered"],
-                out["correct"],
-                out["wrong"],
-                out["skipped"]
-            )
-        )
-
-    elif out["skipped"]:
-        rep.log(
-            "   ℹ️ اختبار الفصل: %s سؤال من غير إجابة "
-            "معروفة — متخطّي"
-            % out["skipped"]
-        )
-
-    return out
-
-
-# ------------------------------------------------------------------ main entry
-
-def solve_syllabus(
-    client,
-    course_id=None,
-    max_chapters=None,
-    say=None,
-    delay=0.8,
-    skip_finished=True
-):
-    """
-    يمشي على الكورس كله ويسجّل الإنجاز درس درس.
-
-    client: qureo.QureoClient بعد login
-    course_id: كود الكورس
-    max_chapters: حد أقصى لعدد الفصول
-    say: دالة بتاخد نص عشان تبعت تقدّم للمستخدم
-    """
-
-    rep = Reporter(say=say)
-    course = pick_course(client, course_id)
-
-    rep.log(
-        "📘 الكورس: %s (%s)"
-        % (course.get("name") or "", course.get("id"))
-    )
-
-    section_id, chapters = list_chapters(client, course)
-
-    if not chapters:
-        rep.log("⚠️ مفيش فصول في الكورس ده")
-        return rep
-
-    todo = []
-
-    for c in chapters:
-        if skip_finished and chapter_is_done(client, c):
-            rep.bump("chapters_skipped")
-        else:
-            todo.append(c)
-
-    if max_chapters:
-        todo = todo[:max_chapters]
-
-    rep.log(
-        "🧭 فصول مطلوبة: %s (متخطّى: %s)"
-        % (
-            len(todo),
-            rep.stats["chapters_skipped"]
-        )
-    )
-
-    for i, ch in enumerate(todo, 1):
-        rep.log(
-            "▶️ فصل %s/%s: %s"
-            % (
-                i,
-                len(todo),
-                ch.get("name") or ch["id"]
-            )
-        )
-
-        try:
-            state = solve_chapter(
-                client,
-                ch,
-                rep,
-                delay=delay
-            )
-
-        except qureo.LoginFailed:
-            raise
-
-        except (
-            qureo.NetworkError,
-            qureo.PlatformBlocked
-        ):
-            raise
-
-        except Exception as e:
-            rep.bump("errors")
-            rep.log(
-                "   ⚠️ فشل: %s" % str(e)[:140]
-            )
-            state = C_FAILED
-
-        if (
-            state == C_LECTURES
-            and _chapter_completed(
-                client,
-                section_id,
-                ch["id"]
-            )
-        ):
-            state = C_DONE
-
-        if state == C_DONE:
-            rep.bump("chapters_done")
-
-        elif state == C_LECTURES:
-            rep.bump("chapters_partial")
-            rep.log(
-                "   ➗ الفصل خلص دروسه بس الاختبار لسه "
-                "— مش محسوب خلص"
-            )
-
-        elif state == C_PARTIAL:
-            rep.bump("chapters_partial")
-            rep.log(
-                "   ➗ الفصل ناقص — مش محسوب خلص"
-            )
-
-        elif state == C_FAILED:
-            rep.bump("chapters_failed")
-
-    # ---- تحقق نهائي من المنصة
-    try:
-        _sid_, fresh = list_chapters(client, course)
-
-        really_done = sum(
-            1
-            for c in fresh
-            if c.get("completed_at")
-        )
-
-        rep.log(
-            "🔎 المنصة بتقول: %s فصل مخلص من %s"
-            % (really_done, len(fresh))
-        )
-
-    except Exception:
-        really_done = None
-
-    rep.log("")
-    rep.log(
-        "✅ خلاص: %s فصل مكتمل / %s درس / %s سؤال"
-        % (
-            rep.stats["chapters_done"],
-            rep.stats["lectures_done"],
-            rep.stats["questions"]
-        )
-    )
-
-    if rep.stats["chapters_partial"]:
-        rep.log(
-            "➗ فصول ناقصة: %s"
-            % rep.stats["chapters_partial"]
-        )
-
-    if rep.stats["errors"]:
-        rep.log(
-            "⚠️ أخطاء: %s"
-            % rep.stats["errors"]
-        )
-
-    rep.really_done = really_done
-    return rep
-
-
-def solve_one_chapter(
-    client,
-    chapter_id,
-    say=None,
-    delay=0.8
-):
-    rep = Reporter(say=say)
-
-    ch = {
-        "id": chapter_id,
-        "name": str(chapter_id)
-    }
-
-    state = solve_chapter(
-        client,
-        ch,
-        rep,
-        delay=delay
-    )
-
-    if state == C_DONE:
-        rep.bump("chapters_done")
-        rep.log(
-            "✅ الفصل %s خلص فعلاً (%s درس)"
-            % (
-                chapter_id,
-                rep.stats["lectures_done"]
-            )
-        )
-
-    else:
-        rep.log(
-            "➗ الفصل %s ما خلصش بالكامل "
-            "(حالة: %s) — %s درس"
-            % (
-                chapter_id,
-                state,
-                rep.stats["lectures_done"]
-            )
-        )
-
-    return rep
-
-
-# ------------------------------------------------------------------ all courses
-
-def solve_all_courses(
-    client,
-    say=None,
-    delay=0.8,
-    grade=None
-):
-    """
-    يحل كورسات الطالب.
-
-    grade:
-      None = كل الكورسات، مثل السلوك الأصلي.
-      "أولى ثانوي" أو "ثانية ثانوي" = محاولة تحديد الكورسات
-      التي تحمل بيانات صريحة تطابق الصف.
-
-    إذا لم تتوفر بيانات واضحة للصف، يوقف العملية بدل حل
-    كورسات قد تخص صفاً آخر.
-    """
-
-    rep = Reporter(say=say)
-
-    try:
-        courses = _list_of_dicts(
-            client.courses(),
-            "courses"
-        )
-
-    except qureo.LoginFailed:
-        raise
-
-    except Exception as e:
-        raise RuntimeError(
-            "تعذر قراءة كورسات الحساب: %s"
-            % str(e)[:150]
-        )
-
-    if not courses:
-        raise RuntimeError(
-            "لم يتم العثور على كورسات في حساب الطالب."
-        )
-
-    def normalize(value):
-        value = str(value or "").strip().lower()
-
-        value = (
-            value.replace("أ", "ا")
-                 .replace("إ", "ا")
-                 .replace("آ", "ا")
-                 .replace("ى", "ي")
-        )
-
-        return " ".join(value.split())
-
-    grade_aliases = {
-        "أولى ثانوي": (
-            "اولي ثانوي",
-            "الصف الاول الثانوي",
-            "الصف الاول ثانوي",
-            "الاول الثانوي",
-            "اول ثانوي",
-        ),
-
-        "ثانية ثانوي": (
-            "ثانيه ثانوي",
-            "الصف الثاني الثانوي",
-            "الصف الثاني ثانوي",
-            "الثاني الثانوي",
-            "ثاني ثانوي",
-        ),
-    }
-
-    # لو تم اختيار صف، لازم نتحقق من بيانات الكورسات.
-    if grade is not None:
-        if grade not in grade_aliases:
-            raise RuntimeError(
-                "الصف الدراسي المحدد غير مدعوم."
-            )
-
-        aliases = tuple(
-            normalize(item)
-            for item in grade_aliases[grade]
-        )
-
-        selected = []
-
-        for course in courses:
-            values = (
-                course.get("name"),
-                course.get("title"),
-                course.get("grade"),
-                course.get("grade_name"),
-                course.get("level_name"),
-            )
-
-            matched = False
-
-            for value in values:
-                course_text = normalize(value)
-
-                if not course_text:
                     continue
 
-                if any(
-                    alias in course_text
-                    for alias in aliases
-                ):
-                    matched = True
+                for activity in activities:
+                    self._check_stop()
+                    self._solve_activity(
+                        course,
+                        chapter,
+                        lesson,
+                        activity,
+                    )
+
+        if not course_failed:
+            self.stats["courses_solved"] += 1
+            self.emit("solving", f"انتهى {name}.", 88)
+
+        self.emit(
+            "solving",
+            f"{name}: أنشطة محلولة "
+            f"{self.stats['activities_solved']} حتى الآن.",
+            89,
+        )
+
+    # ------------------------------------------------------------------
+    def _solve_activity(self, course, chapter, lesson, activity) -> None:
+        self.stats["activities_total"] += 1
+
+        title = activity.get("title") or "نشاط"
+
+        base = {
+            "course": course["title"],
+            "chapter": chapter["title"],
+            "lesson": lesson["title"],
+            "activity": activity["id"],
+            "title": title,
+        }
+
+        status = activity.get("status")
+
+        if status in (
+            True, 1, "completed", "complete", "done", "finished", "passed", True
+        ):
+            self.stats["activities_completed"] += 1
+            self.stats["activities_skipped"] += 1
+
+            self.emit(
+                "solving",
+                f"تخطي «{title}» — مكتمل بالفعل.",
+                level="debug",
+            )
+
+            self._item(base, "already_completed", "مكتمل من قبل")
+            return
+
+        try:
+            detail = self.client.get_activity_detail(activity)
+
+        except QureoError as exc:
+            self.stats["activities_failed"] += 1
+            self.stats["errors"].append({
+                **base,
+                "error": str(exc),
+            })
+
+            self._item(
+                base,
+                "failed",
+                f"تعذّر قراءة النشاط: {exc}",
+            )
+            return
+
+        questions = self.engine.questions_of(
+            detail if isinstance(detail, dict) else {}
+        )
+
+        if not questions:
+            self.stats["activities_skipped"] += 1
+            self._item(
+                base,
+                "skipped",
+                "لا يوجد سؤال قابل للأتمتة في هذا النشاط",
+            )
+            return
+
+        self.stats["questions_total"] += len(questions)
+
+        answers: list[tuple[dict, dict]] = []
+
+        for q in questions:
+            ans = self.engine.solve(
+                q,
+                activity_id=activity["id"],
+            )
+
+            if ans is None:
+                self.stats["needs_answer"] += 1
+                self.stats["activities_skipped"] += 1
+
+                self._item(
+                    base,
+                    "needs_answer",
+                    f"سؤال بدون إجابة موثوقة: {q['prompt'][:120]}",
+                )
+                return
+
+            answers.append((q, ans))
+
+        self.emit(
+            "questions",
+            f"حل «{title}» — {len(answers)} سؤال",
+            payload={"lesson": lesson["title"]},
+        )
+
+        ok_any = False
+        verified: bool | None = None
+
+        for q, ans in answers:
+            payloads = self.engine.build_payloads(
+                activity,
+                q,
+                ans,
+            )
+
+            sent = False
+
+            for payload in payloads:
+                try:
+                    ok, body = self.client.submit_answer(
+                        activity,
+                        payload,
+                    )
+
+                except SessionExpired:
+                    raise
+
+                except QureoError as exc:
+                    self.stats["errors"].append({
+                        **base,
+                        "error": str(exc),
+                    })
+                    continue
+
+                if ok:
+                    sent = True
+                    correct = self.engine.response_is_correct(body)
+
+                    if correct is None:
+                        verified = None if verified is None else verified
+                    else:
+                        verified = (
+                            bool(correct)
+                            if verified is None
+                            else (verified and bool(correct))
+                        )
+
+                    if correct is not False:
+                        self.engine.learn(
+                            q,
+                            ans,
+                            activity_id=activity["id"],
+                        )
+
+                    self.stats["questions_solved"] += 1
                     break
 
-            if matched:
-                selected.append(course)
+            if not sent:
+                self.stats["activities_failed"] += 1
 
-        if not selected:
-            raise RuntimeError(
-                "لم أستطع التأكد من كورسات %s من بيانات QUREO. "
-                "تم إيقاف العملية لحماية حساب الطالب."
-                % grade
-            )
-
-        courses = selected
-        rep.log("🎓 الصف المحدد: %s" % grade)
-
-    valid_courses = [
-        course
-        for course in courses
-        if course.get("id") is not None
-    ]
-
-    if not valid_courses:
-        raise RuntimeError(
-            "لم يتم العثور على معرّفات صالحة للكورسات."
-        )
-
-    rep.log(
-        "📚 عدد الكورسات المحددة: %s"
-        % len(valid_courses)
-    )
-
-    for course in valid_courses:
-        course_id = course.get("id")
-
-        try:
-            result = solve_syllabus(
-                client,
-                course_id=course_id,
-                say=say,
-                delay=delay
-            )
-
-        except qureo.LoginFailed:
-            raise
-
-        except (
-            qureo.NetworkError,
-            qureo.PlatformBlocked
-        ):
-            raise
-
-        except Exception as e:
-            rep.bump("errors")
-            rep.log(
-                "⚠️ كورس %s فشل: %s"
-                % (
-                    course_id,
-                    str(e)[:120]
+                self._item(
+                    base,
+                    "failed",
+                    "فشل تسليم الإجابة (كل أشكال الطلب رجعت رفض)",
                 )
+                return
+
+            ok_any = True
+
+        if not ok_any:
+            self.stats["activities_failed"] += 1
+            self._item(base, "failed", "لم يُرسل أي إجابة")
+            return
+
+        if verified is False:
+            self.stats["activities_failed"] += 1
+            self._item(
+                base,
+                "wrong",
+                "المنصة رجّعت أن الإجابة غير صحيحة",
             )
-            continue
+            return
 
-        for key in rep.stats:
-            rep.stats[key] += result.stats.get(key, 0)
+        self.stats["activities_solved"] += 1
 
-        rep.lines.extend(result.lines[-10:])
-
-    rep.log("")
-
-    rep.log(
-        "✅ الإجمالي: %s فصل / %s درس / %s سؤال"
-        % (
-            rep.stats["chapters_done"],
-            rep.stats["lectures_done"],
-            rep.stats["questions"]
-        )
-    )
-
-    if rep.stats["chapters_partial"]:
-        rep.log(
-            "➗ فصول ناقصة: %s"
-            % rep.stats["chapters_partial"]
+        self._item(
+            base,
+            "solved" if verified else "submitted_unverified",
+            (
+                "تم الحل والتحقق"
+                if verified
+                else "تم التسليم (التحقق غير متاح من رد المنصة)"
+            ),
         )
 
-    if rep.stats["errors"]:
-        rep.log(
-            "⚠️ أخطاء: %s"
-            % rep.stats["errors"]
+    def _item(self, base: dict, status: str, detail: str) -> None:
+        self.emit(
+            "solving",
+            "",
+            None,
+            level="item",
+            payload={
+                **base,
+                "status": status,
+                "detail": detail,
+            },
         )
-
-    return rep
