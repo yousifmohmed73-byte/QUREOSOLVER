@@ -1,8 +1,8 @@
+
 """إعدادات المشروع QUREO SOLVER.
 
 كل المسارات والإعدادات القابلة للتغيير في مكان واحد.
-الإعدادات القابلة للتعديل من الواجهة تُحفظ في data/settings.json
-(رابط المنصة، المهلة، عدد المحاولات، الحفظ في samples ... إلخ).
+الإعدادات القابلة للتعديل من الواجهة تُحفظ في data/settings.json.
 """
 from __future__ import annotations
 
@@ -25,8 +25,13 @@ ROUTES_FILE = DATA_DIR / "routes.json"
 LOGIN_ROUTES_FILE = DATA_DIR / "login_routes.json"
 SESSION_FILE = DATA_DIR / "session.json"
 
+DEFAULT_BASE_URL = os.getenv(
+    "QUREO_BASE_URL",
+    "https://me-portal.qureo.education",
+).rstrip("/")
+
 DEFAULT_SETTINGS = {
-    "base_url": os.getenv("QUREO_BASE_URL", "").rstrip("/"),
+    "base_url": DEFAULT_BASE_URL,
     "timeout": 30,
     "max_retries": 3,
     "delay_between_requests": 0.6,
@@ -57,7 +62,7 @@ def load_settings() -> dict:
             pass
 
     if not data.get("base_url"):
-        data["base_url"] = os.getenv("QUREO_BASE_URL", "").rstrip("/")
+        data["base_url"] = DEFAULT_BASE_URL
 
     return data
 
