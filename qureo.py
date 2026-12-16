@@ -1,654 +1,1571 @@
-# -*- coding: utf-8 -*-
+"""QUREO — ملف الاتصال (HTTP client) وملف الدخول.
+
+مبادئ التصميم:
+1. العميل يجرّب مسارات API المرشحة ويحفظ المسار الذي نجح.
+2. يمكن حفظ استجابات المنصة لتحليل بنيتها.
+3. استخراج الكورسات والفصول والدروس والأنشطة يعتمد على مرادفات مرنة.
+4. عند فشل قراءة البيانات يعرض تشخيصًا للمسارات التي جُرّبت.
 """
-Qureo client (v3) — المسارات الحقيقية للمنصة.
+from __future__ import annotations
 
-الخريطة دي اتطلعت من ملفات HAR حقيقية من المتصفح (تسجيل دخول + فتح كورس +
-إجابة أسئلة)، وكل المسارات اتأكدت من كود الواجهة نفسه:
-
-  الدخول      POST  https://me-portal.qureo.education/oauth2/password-login
-                    body: {"student_id": "...", "password": "..."}
-  بياناتي    GET   /api/study/students/me
-  كورساتي    GET   /api/study/students/courses
-  تفاصيل     GET   /api/study/courses/{course_id}
-  قسم         GET   /api/study/sections/{section_id}
-  فصولي      GET   /api/study/students/sections/{section_id}/chapters
-  فصل         GET   /api/study/chapters/{chapter_id}
-  دروس الفصل GET   /api/study/students/chapters/{chapter_id}/lectures
-  درس         GET   /api/study/lectures/{lecture_id}     ← فيه الإجابات (model_answer)
-  بدء درس    PUT   /api/study/students/lectures/{lecture_id}
-  إنهاء درس  PUT   /api/study/students/lectures/{lecture_id}/complete
-  اختبار     GET/PUT /api/study/students/chapters/{chapter_id}/test
-  إجابة اختيار PUT /api/study/students/{test|review}-questions/{qid}/answer/choice
-  إجابة كود  PUT   /api/study/students/{test|review}-questions/{qid}/answer/description
-
-مفيش أي اختراق هنا: نفس الطلبات اللي المتصفح بيعملها بالظبط، بس من كود.
-ملاحظة مهمة: المنصة محجوبة جغرافياً (CloudFront) على مصر بس، فأي تشغيل
-لازم يعدي من IP مصري.
-"""
-import hashlib
 import json
-import os
 import re
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+import uuid
+from pathlib import Path
+from typing import Any, Iterable
 
 import requests
 
-BASE_URL = "https://me-tp.qureo.education"
-PORTAL_URL = "https://me-portal.qureo.education"
-API = "/api/study"
+from config import (
+    LOGIN_ROUTES_FILE, ROUTES_FILE, SAMPLES_DIR, SESSION_FILE, load_json,
+    load_settings, save_json,
+)
 
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-API_MAP_PATH = os.path.join(HERE, "api_map.json")
-
-# المفاتيح القديمة (متوافقة مع النسخة اللي فاتت) + الجديدة
-API_KEYS = ("login", "userinfo", "me", "courses", "course", "section",
-            "chapters", "chapter", "lectures", "lecture", "complete_lecture",
-            "test", "answer_choice", "answer_description", "test_result")
-
-
-# ------------------------------------------------------------------ errors
-class PlatformBlocked(Exception):
-    """المنصة رفضت السيرفر (حجب بلد / CloudFront)."""
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "ar-EG,ar;q=0.9,en-US;q=0.8,en;q=0.7",
+    "X-Requested-With": "XMLHttpRequest",
+    "Origin": "",
+    "Referer": "",
+}
 
 
-class NetworkError(Exception):
-    """مفيش اتصال أصلاً (بروكسي واقع، DNS، تايم أوت)."""
+# --------------------------------------------------------------------------
+# الاستثناءات
+# --------------------------------------------------------------------------
+class QureoError(Exception):
+    """خطأ عام في التعامل مع المنصة."""
+    kind = "error"
 
-
-class LoginFailed(Exception):
-    """كود الطالب أو الباسورد غلط."""
-
-
-class ApiMissing(Exception):
-    """مسار مطلوب مش موجود في الكلاينت (خطأ برمجي نادر)."""
-
-
-class NotFound(Exception):
-    """المنصة رجّعت 404 (العنصر مش موجود / مش مفتوح للطالب)."""
-
-
-class ApiError(Exception):
-    """المنصة رفضت الطلب (4xx/5xx) — الطلب ما اتنفذش.
-
-    بنرفع الاستثناء ده بدل ما نرجّع dict فاضي، عشان محدش في الكود
-    يحسب العملية ناجحة وهي مرفوضة.
-    """
-
-    def __init__(self, what, status, body=""):
-        self.what = what
+    def __init__(
+        self,
+        message: str,
+        *,
+        detail: str | None = None,
+        status: int | None = None,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.detail = detail
         self.status = status
-        self.body = (body or "")[:400]
-        self.data = {}
-        try:
-            parsed = json.loads(body or "{}")
-            if isinstance(parsed, dict):
-                self.data = parsed
-        except Exception:
-            self.data = {}
-        super(ApiError, self).__init__("%s -> HTTP %s %s" % (what, status, self.body))
-
-    def flag(self, name):
-        """أعلام الأخطاء اللي المنصة بترجّعها في البودي (already_answered …)."""
-        return bool(self.data.get(name))
-
-
-# ------------------------------------------------------------------ helpers
-SCHEME_RE = re.compile(r"^(https?|socks5h?|socks4)://", re.I)
-HOSTPORT_RE = re.compile(r"^[A-Za-z0-9._\-]+:\d{2,5}$")
-
-
-def parse_proxies(raw):
-    """بيقبل بروكسي واحد أو أكتر مفصولين بفاصلة/سطر جديد/مسافة."""
-    out = []
-    for chunk in re.split(r"[\s,;]+", str(raw or "")):
-        chunk = chunk.strip().strip('"\'')
-        if not chunk or "=" in chunk:
-            continue
-        if SCHEME_RE.match(chunk):
-            norm = chunk
-        elif HOSTPORT_RE.match(chunk):
-            norm = "http://" + chunk
-        else:
-            continue
-        if norm not in out:
-            out.append(norm)
-    return out
-
-
-# ------------------------------------------------------------------ بركة البروكسي
-# قاعدة v8 — «أي حد من أي بلد»:
-#   المنصة (CloudFront) بترفض أي IP بره مصر. الـ IP اللي المنصة بتشوفه هو
-#   IP البروكسي بتاع السيرفر — **مش IP المستخدم**. يعني المستخدم في أي بلد،
-#   وحتى لو فاتح VPN، البوت شغال عنده عادي؛ المهم الخروج بتاعنا يبقى مصري.
-#   عشان كده مفيش «اتصال مباشر» خالص: لو مفيش بروكسي شغال، الحل بيوقف
-#   بأدب ويرجّع الرصيد، ومش بنحاول نخرج من شبكة السيرفر نفسها.
-#
-# الكاش ده بيخلّي الفحص رخيص: البروكسي الشغال بنثق فيه 5 دقايق،
-# واللي واقع بنستبعده دقيقتين — بدل ما نستناه في كل عملية.
-PROBE_TIMEOUT = 8
-HEALTH_OK_TTL = 300
-HEALTH_BAD_TTL = 120
-
-_health = {}
-_health_lock = threading.Lock()
-
-
-def _health_get(proxy):
-    with _health_lock:
-        h = _health.get(proxy)
-    if not h:
-        return None
-    ttl = HEALTH_OK_TTL if h.get("ok") else HEALTH_BAD_TTL
-    if time.time() - h.get("at", 0) > ttl:
-        return None
-    return dict(h)
-
-
-def _health_set(proxy, info):
-    info = dict(info or {})
-    info["at"] = time.time()
-    info["proxy"] = proxy
-    with _health_lock:
-        _health[proxy] = info
-    return dict(info)
-
-
-def forget_health(proxy=None):
-    """يمسح الكاش (بروكسي واحد، أو الكل لو محددتش)."""
-    with _health_lock:
-        if proxy is None:
-            _health.clear()
-        else:
-            _health.pop(proxy, None)
-
-
-def probe_proxy(proxy, timeout=PROBE_TIMEOUT, use_cache=True):
-    """حالة بروكسي واحد (بالكاش). مستحيل ترمي استثناء."""
-    if use_cache:
-        h = _health_get(proxy)
-        if h is not None:
-            return h
-    try:
-        info = QureoClient(proxy=proxy, timeout=timeout).probe()
-    except Exception as e:                      # أي مفاجأة = بروكسي واقع
-        info = {"ok": False, "status": 0, "kind": "network", "detail": str(e)[:200]}
-    return _health_set(proxy, info)
-
-
-def check_proxies(proxies, timeout=PROBE_TIMEOUT, use_cache=True):
-    """بيفحص كل البروكسيات في نفس الوقت → {proxy: info}.
-
-    التتابع كان بيخلي 5 بروكسيات واقعة = انتظار دقايق؛ بالتوازي = فحص واحد.
-    """
-    uniq = list(dict.fromkeys([p for p in (proxies or []) if p]))
-    if not uniq:
-        return {}
-    if len(uniq) == 1:
-        return {uniq[0]: probe_proxy(uniq[0], timeout=timeout, use_cache=use_cache)}
-    out = {}
-    with ThreadPoolExecutor(max_workers=min(8, len(uniq))) as ex:
-        futs = {ex.submit(probe_proxy, p, timeout, use_cache): p for p in uniq}
-        for fut, p in futs.items():
-            try:
-                out[p] = fut.result()
-            except Exception as e:
-                out[p] = {"ok": False, "status": 0, "kind": "network",
-                          "detail": str(e)[:200], "proxy": p}
-    return out
-
-
-def sticky_proxy(uid, proxies):
-    """كل مستخدم ليه بروكسي ثابت — جلسته تبقى طبيعية ومش بتتنقّل مع كل طلب."""
-    uniq = [p for p in (proxies or []) if p]
-    if not uniq:
-        return None
-    h = hashlib.sha1(str(uid or 0).encode("utf-8")).digest()
-    return uniq[h[0] % len(uniq)]
-
-
-def pick_proxy(proxies, prefer=None, timeout=PROBE_TIMEOUT):
-    """أول بروكسي شغال: المفضل الأول (كاش فوري)، وبعدين الباقي بالتوازي.
-
-    بيرجع (proxy|None, info, tried).
-    """
-    uniq = list(dict.fromkeys([p for p in (proxies or []) if p]))
-    if not uniq:
-        return None, {"ok": False, "status": 0, "kind": "no_proxy"}, []
-
-    order = ([prefer] if prefer in uniq else []) + [p for p in uniq if p != prefer]
-    tried = []
-    info = probe_proxy(order[0], timeout=timeout)
-    tried.append((order[0], info))
-    if info.get("ok"):
-        return order[0], info, tried
-
-    rest = order[1:]
-    if rest:
-        res = check_proxies(rest, timeout=timeout)
-        for p in rest:
-            i = res.get(p) or {"ok": False, "status": 0, "kind": "network"}
-            tried.append((p, i))
-            if i.get("ok"):
-                return p, i, tried
-
-    return None, tried[-1][1], tried
-
-
-def health_snapshot(proxies=None):
-    """حالة البروكسيات من الكاش — للوحة التحكم والمراقبة."""
-    uniq = list(dict.fromkeys([p for p in (proxies or []) if p]))
-    ok, bad, unknown = [], [], []
-    for p in uniq:
-        h = _health_get(p)
-        if h is None:
-            unknown.append(p)
-        elif h.get("ok"):
-            ok.append(p)
-        else:
-            bad.append(p)
-    return {"ok": ok, "bad": bad, "unknown": unknown, "total": len(uniq)}
-
-
-def _absolute(url):
-    if not url:
-        return url
-    if url.startswith("http://") or url.startswith("https://"):
-        return url
-    return BASE_URL + (url if url.startswith("/") else "/" + url)
-
-
-def load_api_map(path=None):
-    path = path or API_MAP_PATH
-    data = {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f) or {}
-    except Exception:
-        data = {}
-    return {k: (_absolute(data.get(k)) if data.get(k) else None) for k in API_KEYS}
-
-
-def save_api_map(mapping, path=None):
-    path = path or API_MAP_PATH
-    clean = {k: (mapping.get(k) or None) for k in API_KEYS}
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(clean, f, ensure_ascii=False, indent=2)
-    return path
-
-
-def exit_info(proxy=None, timeout=15):
-    """بلد و IP الخروج اللي الطلبات طالعة منه. بيرجع {} لو فشل."""
-    try:
-        r = requests.get(
-            "https://ipinfo.io/json",
-            headers={"User-Agent": UA},
-            proxies={"http": proxy, "https": proxy} if proxy else None,
-            timeout=timeout,
-        )
-        d = r.json() or {}
-        return {"ip": d.get("ip"), "country": d.get("country"),
-                "org": d.get("org")}
-    except Exception:
-        return {}
-
-
-# ------------------------------------------------------------------ client
-class QureoClient:
-    def __init__(self, proxy=None, timeout=30, api_map=None):
-        self.timeout = timeout
-        self.proxy = (proxy or "").strip() or None
-        self.api = api_map if api_map is not None else load_api_map()
-        self.student = None
-        self.s = requests.Session()
-        self.s.headers.update({
-            "User-Agent": UA,
-            "Accept": "application/json, text/plain, */*",
-            "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
-            "Origin": BASE_URL,
-            "Referer": BASE_URL + "/",
-        })
-        if self.proxy:
-            self.s.proxies = {"http": self.proxy, "https": self.proxy}
-
-    # -- low level -----------------------------------------------------
-    def _req(self, method, url, **kw):
-        kw.setdefault("timeout", self.timeout)
-        try:
-            return self.s.request(method, _absolute(url), **kw)
-        except requests.RequestException as e:
-            raise NetworkError(str(e)[:300])
-
-    def _json(self, r):
-        try:
-            return r.json()
-        except Exception:
-            return {"raw": (r.text or "")[:1000]}
-
-    def probe(self):
-        """يفحص هل المنصة متاحة من السيرفر/البروكسي ده ولا لأ."""
-        try:
-            r = self._req("GET", "/", allow_redirects=True)
-        except NetworkError as e:
-            return {"ok": False, "status": 0, "kind": "network",
-                    "detail": str(e), "proxy": self.proxy}
-        body = (r.text or "")[:4000]
-        if r.status_code in (403, 451) or "block access from your country" in body:
-            return {"ok": False, "status": r.status_code, "kind": "country_block",
-                    "detail": "CloudFront country block", "proxy": self.proxy}
-        if r.status_code >= 400:
-            return {"ok": False, "status": r.status_code, "kind": "http",
-                    "detail": body[:200], "proxy": self.proxy}
-        return {"ok": True, "status": r.status_code, "kind": "ok",
-                "detail": "", "proxy": self.proxy}
-
-    # -- auth ----------------------------------------------------------
-    def login(self, student_id, password):
-        """دخول بكود الطالب + الباسورد (نفس اللي الواجهة بتبعته)."""
-        payload = {"student_id": str(student_id).strip(), "password": str(password)}
-        r = self._req(
-            "POST", PORTAL_URL + "/oauth2/password-login",
-            json=payload, allow_redirects=False,
-            headers={"Origin": PORTAL_URL,
-                     "Referer": PORTAL_URL + "/login",
-                     "Content-Type": "application/json"},
-        )
-        if r.status_code in (400, 401, 403, 422):
-            raise LoginFailed("HTTP %s: %s" % (r.status_code, (r.text or "")[:200]))
-        if r.status_code >= 500:
-            raise NetworkError("HTTP %s" % r.status_code)
-
-        # تثبيت الجلسة على دومين التطبيق (نفس اللي المتصفح بيعمله)
-        try:
-            self.me()
-        except Exception:
-            pass
-        info = {}
-        try:
-            rr = self._req("GET", PORTAL_URL + "/oauth2/userinfo",
-                           headers={"Referer": PORTAL_URL + "/"})
-            if rr.ok:
-                info = self._json(rr)
-        except Exception:
-            pass
-        self.student = info or {}
-        return self.student
-
-    # -- GETs ----------------------------------------------------------
-    def me(self):
-        r = self._req("GET", API + "/students/me")
-        if r.status_code == 401 or r.status_code == 403:
-            raise LoginFailed("students/me -> %s" % r.status_code)
-        r.raise_for_status()
-        return self._json(r)
-
-    def courses(self):
-        r = self._req("GET", API + "/students/courses")
-        r.raise_for_status()
-        return self._json(r)
-
-    def course(self, course_id):
-        r = self._req("GET", API + "/courses/%s" % course_id)
-        r.raise_for_status()
-        return self._json(r)
-
-    def section(self, section_id):
-        r = self._req("GET", API + "/sections/%s" % section_id)
-        r.raise_for_status()
-        return self._json(r)
-
-    def chapters(self, section_id):
-        """فصول القسم مع تقدّم الطالب (completed_at / diamond)."""
-        r = self._req("GET", API + "/students/sections/%s/chapters" % section_id)
-        r.raise_for_status()
-        return self._json(r)
-
-    def chapter(self, chapter_id):
-        r = self._req("GET", API + "/chapters/%s" % chapter_id)
-        r.raise_for_status()
-        return self._json(r)
-
-    def lectures(self, chapter_id):
-        r = self._req("GET", API + "/students/chapters/%s/lectures" % chapter_id)
-        r.raise_for_status()
-        return self._json(r)
-
-    def lecture(self, lecture_id):
-        """الدرس كامل — وجواه إجابات الأسئلة (model_answer)."""
-        r = self._req("GET", API + "/lectures/%s" % lecture_id)
-        if r.status_code == 404:
-            raise NotFound("lecture %s" % lecture_id)
-        r.raise_for_status()
-        return self._json(r)
-
-    # -- writes --------------------------------------------------------
-    def start_lecture(self, lecture_id):
-        """بيسجّل بداية الدرس. الاستثناء هنا مش قاتل، بس بنرجّع الرد."""
-        r = self._req("PUT", API + "/students/lectures/%s" % lecture_id, json={})
-        return r
-
-    def save_talk(self, talk_id, payload):
-        r = self._req("PUT", API + "/students/lecture-talks/%s" % talk_id,
-                      data=json.dumps(payload), headers={"Content-Type": "application/json"})
-        return r
-
-    def complete_lecture(self, lecture_id):
-        r = self._req("PUT", API + "/students/lectures/%s/complete" % lecture_id, json={})
-        return r
-
-    def format_code(self, course_id, code, lang):
-        """فحص/تنسيق الكود (نفس زرار التشغيل في المحرر)."""
-        r = self._req("POST", API + "/students/courses/%s/format" % course_id,
-                      json={"code": code, "lang": lang})
-        return self._json(r)
-
-    # -- اختبار الفصل (test / review) ----------------------------------
-    def test_status(self, chapter_id):
-        r = self._req("GET", API + "/students/chapters/%s/test" % chapter_id)
-        self._raise_for(r, "test status %s" % chapter_id)
-        return self._json(r)
-
-    def start_test(self, chapter_id):
-        """بدء الاختبار. 400 مع last_lecture_not_completed = فصل مش جاهز."""
-        r = self._req("PUT", API + "/students/chapters/%s/test" % chapter_id, json={})
-        return r
-
-    def test_result(self, chapter_id):
-        r = self._req("GET", API + "/students/chapters/%s/test/result" % chapter_id)
-        self._raise_for(r, "test result %s" % chapter_id)
-        return self._json(r)
-
-    def _raise_for(self, r, what):
-        """أي رد >= 400 يتحوّل استثناء — مفيش 'نجاح' وهمي."""
-        if r.status_code == 404:
-            raise NotFound(what)
-        if r.status_code >= 400:
-            raise ApiError(what, r.status_code, getattr(r, "text", ""))
-        return r
-
-    def answer_choice(self, question_id, choice_id, review=False):
-        """إجابة سؤال اختيار — payload واحد بس: {"choice_id": id}.
-
-        (ده بالظبط اللي الواجهة بتبعته: choice_id. مفيش أي محاولة بصيغ
-        تانية، لأن كل محاولة زيادة = محاولة غلط محسوبة على الطالب.)
-        """
-        kind = "review" if review else "test"
-        url = API + "/students/%s-questions/%s/answer/choice" % (kind, question_id)
-        r = self._req("PUT", url, json={"choice_id": choice_id})
-        self._raise_for(r, "answer/choice %s" % question_id)
-        return self._json(r)
-
-    def answer_description(self, question_id, code, review=False):
-        """إجابة سؤال كود — payload واحد بس: {"answer_code": code}."""
-        kind = "review" if review else "test"
-        url = API + "/students/%s-questions/%s/answer/description" % (kind, question_id)
-        r = self._req("PUT", url, json={"answer_code": code})
-        self._raise_for(r, "answer/description %s" % question_id)
-        return self._json(r)
-
-    # -- توافق مع النسخة القديمة ---------------------------------------
-    def get(self, key, **params):
-        if not self.api.get(key):
-            raise ApiMissing(key)
-        return self._req("GET", self.api[key], params=params or None)
-
-    def post(self, key, payload):
-        if not self.api.get(key):
-            raise ApiMissing(key)
-        return self._req("POST", self.api[key], json=payload)
-
-    def questions(self, chapter_id):
-        """كل أسئلة الفصل من دروسه (مع الإجابة الصحيحة)."""
-        out = []
-        for lec in (self.chapter(chapter_id).get("lectures") or []):
-            try:
-                data = self.lecture(lec.get("id"))
-            except Exception:
-                continue
-            out.extend(extract_questions(data))
-        return out
-
-    def submit(self, question_id, answer):
-        """الإجابة بتتحقق في المتصفح، والسيرفر بيسجل الإنجاز بس."""
-        return {"ok": True, "question": question_id}
-
-
-# ------------------------------------------------------------------ parsing
-TAG_RE = re.compile(r"\[\[/?(?:bdi|code|copy|inlineCode)\]\]")
-
-
-def clean_text(text):
-    return TAG_RE.sub("", text or "").strip()
-
-
-def _fill(code, placeholders):
-    """بيركّب الكود النهائي: بيحط إجابة كل فراغ في مكانه."""
-    out = code or ""
-    for ph in (placeholders or []):
-        name = ph.get("name")
-        val = ph.get("model_answer") or ph.get("alternative_code") or ""
-        if name:
-            out = out.replace(name, val)
-    return out
-
-
-def extract_questions(lecture_json):
-    """
-    يطلع من رد الدرس كل سؤال مع الإجابة النموذجية بتاعته.
-
-    بيرجع list من dicts:
-      {lecture_id, question_id, no, text, lang, answer, editor_type}
-    """
-    out = []
-    data = lecture_json or {}
-    lecture_id = (data.get("lecture") or {}).get("id")
-    for talk in (data.get("talks") or []):
-        body = talk.get("body") or {}
-        question = body.get("question") or {}
-        codes = body.get("codes") or []
-        if not question and not codes:
-            continue
-        for code in codes:
-            answer = (code.get("model_answer") or "").strip()
-            editor_type = body.get("editor_type") or ("part" if code.get("placeholders") else "code")
-            if editor_type == "part" and code.get("placeholders"):
-                assembled = _fill(code.get("code"), code.get("placeholders"))
-                if assembled.strip():
-                    answer = assembled
-            out.append({
-                "lecture_id": lecture_id,
-                "question_id": question.get("no") or talk.get("id"),
-                "no": question.get("no"),
-                "text": clean_text(question.get("text")),
-                "lang": code.get("lang") or "python",
-                "answer": answer,
-                "editor_type": editor_type,
-                "guide": clean_text(body.get("guide")),
-            })
-    # شيل أي سؤال من غير إجابة (مش هنقدر نحله من غير تخمين)
-    return [q for q in out if q.get("answer")]
-
-
-# ------------------------------------------------------------------ diagnose
-def diagnose(proxy_raw=""):
-    """تقرير كامل: السيرفر على طول + كل بروكسي متسجل (بالتوازي)."""
-    report = {"direct": None, "proxies": [], "health": None}
-
-    direct = QureoClient(proxy=None, timeout=PROBE_TIMEOUT).probe()
-    info = exit_info(None, timeout=10)
-    direct["country"] = info.get("country") or "?"
-    direct["ip"] = info.get("ip") or "?"
-    direct["org"] = info.get("org") or "?"
-    direct["proxy"] = None
-    report["direct"] = direct
-
-    proxies = parse_proxies(proxy_raw)
-    report["health"] = health_snapshot(proxies)
-    if not proxies:
-        return report
-
-    # الفحص + بلد الخروج لكل بروكسي في نفس الوقت (كان تتابع = دقايق مع 5 بروكسيات)
-    with ThreadPoolExecutor(max_workers=min(8, len(proxies))) as ex:
-        futs = {ex.submit(probe_proxy, p, PROBE_TIMEOUT, False): p for p in proxies}
-        infos = {p: f.result() for f, p in futs.items()}
-        futs2 = {ex.submit(exit_info, p, 10): p for p in proxies}
-        exits = {p: f.result() for f, p in futs2.items()}
-
-    for p in proxies:
-        res = dict(infos.get(p) or {})
-        info = exits.get(p) or {}
-        res["country"] = info.get("country") or "?"
-        res["ip"] = info.get("ip") or "?"
-        res["org"] = info.get("org") or "?"
-        res["proxy"] = p
-        report["proxies"].append(res)
-
-    return report
-
-
-def status_text(proxy=None):
-    p = QureoClient(proxy=proxy).probe()
-    return p["ok"], (p["status"] or 0)
-
-
-# ------------------------------------------------------------------ screenshot
-def grab_screenshot(url, out_path, proxy=None, timeout=45):
-    """صورة حقيقية من الصفحة بمتصفح فعلي. None لو المتصفح مش متاح/الصفحة مش فتحت."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except Exception:
-        return None
-
-    launch = {
-        "headless": True,
-        "args": ["--no-sandbox", "--disable-dev-shm-usage",
-                 "--disable-blink-features=AutomationControlled"],
+
+
+class NotConfigured(QureoError):
+    kind = "not_configured"
+
+
+class LoginFailed(QureoError):
+    kind = "login_failed"
+
+
+class SessionExpired(QureoError):
+    kind = "session_expired"
+
+
+class Blocked(QureoError):
+    kind = "blocked"
+
+
+class ShapeError(QureoError):
+    kind = "shape_error"
+
+
+class NetworkError(QureoError):
+    kind = "network"
+
+
+class EmbedNotFound(QureoError):
+    kind = "not_found"
+
+
+# --------------------------------------------------------------------------
+# مسارات المنصة المرشحة
+# --------------------------------------------------------------------------
+LOGIN_PATHS = [
+    "/api/login", "/api/auth/login", "/api/v1/login",
+    "/api/v1/auth/login", "/api/student/login",
+    "/api/students/login", "/api/signin", "/api/auth/signin",
+    "/api/authenticate", "/api/token", "/auth/login",
+    "/login", "/signin",
+]
+
+SESSION_PROBE_PATHS = [
+    "/api/me", "/api/user", "/api/profile", "/api/v1/me",
+    "/api/auth/me", "/api/student/me", "/api/students/me",
+    "/api/current-user", "/api/account", "/api/dashboard",
+    "/api/home", "/dashboard", "/home",
+]
+
+COURSE_PATHS = [
+    "/api/courses", "/api/v1/courses", "/api/course",
+    "/api/student/courses", "/api/students/courses",
+    "/api/me/courses", "/api/my/courses",
+    "/api/curriculum", "/api/curricula",
+    "/api/enrollments", "/api/student/enrollments",
+    "/api/learning/courses", "/api/lms/courses",
+]
+
+COURSE_DETAIL_PATHS = [
+    "/api/courses/{id}",
+    "/api/v1/courses/{id}",
+    "/api/course/{id}",
+    "/api/student/courses/{id}",
+    "/api/courses/{id}/content",
+    "/api/courses/{id}/chapters",
+    "/api/course/{id}/chapters",
+]
+
+CHAPTER_DETAIL_PATHS = [
+    "/api/chapters/{id}",
+    "/api/chapter/{id}",
+    "/api/v1/chapters/{id}",
+    "/api/chapters/{id}/lessons",
+    "/api/chapter/{id}/lessons",
+    "/api/lessons?chapter_id={id}",
+    "/api/chapters/{id}/activities",
+]
+
+LESSON_DETAIL_PATHS = [
+    "/api/lessons/{id}",
+    "/api/lesson/{id}",
+    "/api/v1/lessons/{id}",
+    "/api/lessons/{id}/activities",
+    "/api/lesson/{id}/activities",
+    "/api/activities?lesson_id={id}",
+    "/api/lessons/{id}/exercises",
+]
+
+ACTIVITY_DETAIL_PATHS = [
+    "/api/activities/{id}",
+    "/api/activity/{id}",
+    "/api/exercises/{id}",
+    "/api/exercise/{id}",
+    "/api/questions?activity_id={id}",
+]
+
+SUBMIT_PATHS = [
+    "/api/answers",
+    "/api/answer",
+    "/api/exercises/{id}/submit",
+    "/api/exercise/{id}/submit",
+    "/api/activities/{id}/submit",
+    "/api/activity/{id}/submit",
+    "/api/questions/{id}/answer",
+    "/api/submit",
+    "/api/lessons/{id}/submit",
+]
+
+
+# --------------------------------------------------------------------------
+# أسماء الحقول المحتملة
+# --------------------------------------------------------------------------
+TITLE_KEYS = [
+    "title", "name", "label", "display_name", "displayName",
+    "course_name", "courseName", "chapter_name", "chapterName",
+    "lesson_name", "lessonName", "activity_name", "activityName",
+    "subject", "topic", "heading", "text",
+]
+
+ID_KEYS = [
+    "id", "_id", "uuid", "pk", "key", "slug", "code",
+    "course_id", "courseId", "chapter_id", "chapterId",
+    "lesson_id", "lessonId", "activity_id", "activityId",
+    "exercise_id", "exerciseId",
+]
+
+CHILD_HINTS = {
+    "course": [
+        "chapters", "sections", "units", "curriculum",
+        "modules", "lessons", "activities",
+    ],
+    "chapter": [
+        "lessons", "activities", "exercises",
+        "items", "children", "steps",
+    ],
+    "lesson": [
+        "activities", "exercises", "questions",
+        "tasks", "steps", "blocks",
+    ],
+    "activity": ["questions", "items", "tasks", "steps"],
+    "question": ["choices", "options", "answers", "blocks"],
+}
+
+STATUS_KEYS = [
+    "status", "state", "completed", "is_completed",
+    "isCompleted", "done", "finished", "passed",
+    "is_passed", "isPassed", "progress_status",
+    "progressStatus",
+]
+
+PROGRESS_KEYS = [
+    "progress", "percent", "percentage",
+    "completion", "score", "percentage_completed",
+]
+
+
+# --------------------------------------------------------------------------
+# أدوات استخراج البيانات
+# --------------------------------------------------------------------------
+def _pick(d: dict, keys: Iterable[str]) -> Any:
+    for key in keys:
+        if key in d and d[key] not in (None, "", [], {}):
+            return d[key]
+
+    normalized = {
+        re.sub(r"[_\-]", "", str(key)).lower(): value
+        for key, value in d.items()
     }
-    if proxy:
-        launch["proxy"] = {"server": proxy}
-    browser = None
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(**launch)
-            ctx = browser.new_context(
-                viewport={"width": 1280, "height": 800},
-                locale="ar-EG",
-                user_agent=UA,
+
+    for key in keys:
+        normalized_key = re.sub(r"[_\-]", "", key).lower()
+        if normalized_key in normalized:
+            value = normalized[normalized_key]
+            if value not in (None, "", [], {}):
+                return value
+
+    return None
+
+
+def _as_str(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return ""
+
+
+def _walk(obj: Any, path: str = "$") -> Iterable[tuple[str, Any]]:
+    """يمشي على كل العقد داخل استجابة JSON."""
+    yield path, obj
+
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            yield from _walk(value, f"{path}.{key}")
+
+    elif isinstance(obj, list):
+        for index, value in enumerate(obj[:200]):
+            yield from _walk(value, f"{path}[{index}]")
+
+
+def _looks_like_entity(d: Any, kind: str, path: str) -> int:
+    """يحسب مدى احتمال أن القاموس يمثل كورسًا أو فصلًا أو غيره."""
+    if not isinstance(d, dict):
+        return -1
+
+    score = 0
+
+    title = _pick(d, TITLE_KEYS)
+    ident = _pick(d, ID_KEYS)
+
+    if title:
+        score += 2
+
+    if ident is not None:
+        score += 2
+
+    low_path = path.lower()
+
+    if kind in low_path:
+        score += 4
+
+    if any(
+        hint.lower() in low_path
+        for hint in CHILD_HINTS.get(kind, [])
+    ):
+        score += 2
+
+    child_hints = [
+        hint.lower()
+        for hint in CHILD_HINTS.get(kind, [])
+    ]
+
+    for key in d:
+        if str(key).lower() in child_hints:
+            score += 3
+
+    if isinstance(
+        _pick(d, ["questions", "question", "prompt", "body"]),
+        (dict, list),
+    ):
+        score += 1
+
+    return score
+
+
+def extract_entities(
+    payload: Any,
+    kind: str,
+    *,
+    min_score: int = 3,
+) -> list[dict]:
+    """يستخرج أفضل قائمة كيانات من استجابة المنصة."""
+    best: tuple[int, list[dict], str] = (0, [], "")
+
+    for path, node in _walk(payload):
+        if not isinstance(node, list) or not node:
+            continue
+
+        dicts = [
+            item for item in node
+            if isinstance(item, dict)
+        ]
+
+        if not dicts:
+            continue
+
+        scores = [
+            _looks_like_entity(item, kind, path)
+            for item in dicts
+        ]
+
+        good = [
+            item
+            for item, score in zip(dicts, scores)
+            if score >= min_score
+        ]
+
+        if not good:
+            continue
+
+        total = (
+            sum(score for score in scores if score >= min_score)
+            + len(good) * 2
+        )
+
+        if total > best[0]:
+            best = (total, good, path)
+
+    return best[1]
+
+
+def normalize_entity(d: dict) -> dict:
+    """يحوّل العنصر إلى شكل موحد مع الحفاظ على بياناته الأصلية."""
+    ident = _pick(d, ID_KEYS)
+    title = _pick(d, TITLE_KEYS)
+    status = _pick(d, STATUS_KEYS)
+    progress = _pick(d, PROGRESS_KEYS)
+
+    return {
+        "id": _as_str(ident),
+        "title": (
+            _as_str(title)
+            or (
+                f"#{_as_str(ident)}"
+                if ident is not None
+                else "بدون عنوان"
             )
-            page = ctx.new_page()
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
-            page.wait_for_timeout(2500)
-            page.screenshot(path=out_path, full_page=False)
-            return out_path
-    except Exception:
-        return None
-    finally:
+        ),
+        "status": status,
+        "progress": progress,
+        "raw": d,
+    }
+
+
+def _flatten_text(d: Any) -> str:
+    """يجمع النصوص الموجودة داخل العنصر."""
+    parts: list[str] = []
+
+    for _, node in _walk(d):
+        if isinstance(node, (str, int, float)) and not isinstance(node, bool):
+            parts.append(str(node))
+
+    return " | ".join(parts)
+
+
+# --------------------------------------------------------------------------
+# عميل QUREO
+# --------------------------------------------------------------------------
+class QureoClient:
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        settings: dict | None = None,
+        *,
+        job_id: str | None = None,
+        save_samples: bool | None = None,
+    ):
+        self.settings = settings or load_settings()
+
+        base = (
+            base_url
+            or self.settings.get("base_url")
+            or ""
+        ).strip()
+
+        if not base:
+            raise NotConfigured(
+                "رابط منصة QUREO غير مضبوط. افتح لوحة التحكم "
+                "ثم إعدادات الاتصال واكتب رابط المنصة."
+            )
+
+        if not base.startswith("http"):
+            base = "https://" + base
+
+        self.base_url = base.rstrip("/")
+        self.timeout = int(self.settings.get("timeout", 30))
+        self.max_retries = int(self.settings.get("max_retries", 3))
+        self.delay = float(
+            self.settings.get("delay_between_requests", 0.6)
+        )
+
+        self.save_samples = (
+            bool(self.settings.get("save_samples", True))
+            if save_samples is None
+            else save_samples
+        )
+
+        self.job_id = job_id or uuid.uuid4().hex[:8]
+
+        self.session = requests.Session()
+        self.session.headers.update(DEFAULT_HEADERS)
+        self.session.headers["Origin"] = self.base_url
+        self.session.headers["Referer"] = self.base_url + "/"
+
+        self.login_routes: list[dict] = (
+            load_json(LOGIN_ROUTES_FILE, []) or []
+        )
+
+        self.routes: dict[str, list[str]] = (
+            load_json(ROUTES_FILE, {}) or {}
+        )
+
+        # جلسة محفوظة من استيراد HAR.
+        self.saved_session: dict = (
+            load_json(SESSION_FILE, {}) or {}
+        )
+
+        for key, value in (
+            self.saved_session.get("headers") or {}
+        ).items():
+            try:
+                self.session.headers[str(key)] = str(value)
+            except Exception:
+                pass
+
+        for cookie in self.saved_session.get("cookies") or []:
+            try:
+                if cookie.get("name"):
+                    self.session.cookies.set(
+                        str(cookie["name"]),
+                        str(cookie.get("value") or ""),
+                    )
+            except Exception:
+                pass
+
+        for route in self.settings.get("login_routes") or []:
+            if route not in self.login_routes:
+                self.login_routes.append(route)
+
+        self.last_error: str | None = None
+        self._req_count = 0
+
+        # تشخيص آمن للمسارات دون حفظ محتوى ردود المنصة.
+        self.last_path_diagnostics: list[dict[str, Any]] = []
+
+    # ----------------------------------------------------------------------
+    # HTTP
+    # ----------------------------------------------------------------------
+    def _url(self, path: str) -> str:
+        if path.startswith("http"):
+            return path
+
+        return self.base_url + (
+            path if path.startswith("/") else "/" + path
+        )
+
+    def _save_sample(
+        self,
+        name: str,
+        status: int,
+        body: Any,
+        url: str,
+    ) -> None:
+        if not self.save_samples:
+            return
+
         try:
-            if browser is not None:
-                browser.close()
+            safe = re.sub(
+                r"[^A-Za-z0-9_.-]+",
+                "_",
+                name,
+            )[:80]
+
+            suffix = uuid.uuid4().hex[:6]
+
+            output = (
+                SAMPLES_DIR
+                / f"{self.job_id}__{safe}__{suffix}.json"
+            )
+
+            output.write_text(
+                json.dumps(
+                    {
+                        "url": url,
+                        "status": status,
+                        "saved_at": time.strftime(
+                            "%Y-%m-%d %H:%M:%S"
+                        ),
+                        "body": body,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )[:2_000_000],
+                "utf-8",
+            )
+
+        except Exception:
+            pass
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any = None,
+        data: Any = None,
+        params: Any = None,
+        expect: str = "json",
+        allow_redirects: bool = True,
+        sample_name: str | None = None,
+    ) -> tuple[int, Any]:
+
+        url = self._url(path)
+        last_exc: Exception | None = None
+
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                if self.delay:
+                    time.sleep(
+                        self.delay
+                        if attempt == 1
+                        else self.delay * attempt
+                    )
+
+                self._req_count += 1
+
+                response = self.session.request(
+                    method.upper(),
+                    url,
+                    json=json_body,
+                    data=data,
+                    params=params,
+                    timeout=self.timeout,
+                    allow_redirects=allow_redirects,
+                )
+
+                status = response.status_code
+
+                if (
+                    status in (429, 403)
+                    or (
+                        status == 503
+                        and "cloudflare" in response.text.lower()
+                    )
+                ):
+                    self._save_sample(
+                        sample_name or path,
+                        status,
+                        response.text[:4000],
+                        url,
+                    )
+
+                    if self._looks_blocked(response):
+                        raise Blocked(
+                            "المنصة رافضة الطلبات من هذا الاتصال.",
+                            status=status,
+                            detail=response.text[:500],
+                        )
+
+                if status >= 500 and attempt < self.max_retries:
+                    last_exc = NetworkError(
+                        f"الخادم رجّع {status}",
+                        status=status,
+                    )
+                    time.sleep(1.5 * attempt)
+                    continue
+
+                content_type = (
+                    response.headers.get("Content-Type") or ""
+                ).lower()
+
+                if "json" in content_type:
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        body = response.text
+                else:
+                    body = response.text
+
+                self._save_sample(
+                    sample_name or f"{method}_{path}",
+                    status,
+                    body,
+                    url,
+                )
+
+                return status, body
+
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                last_exc = NetworkError(
+                    f"فشل الاتصال بالمنصة: {exc.__class__.__name__}"
+                )
+
+                if attempt < self.max_retries:
+                    time.sleep(1.5 * attempt)
+                    continue
+
+                raise last_exc
+
+        raise last_exc or NetworkError(
+            "فشل الطلب بدون سبب معروف"
+        )
+
+    @staticmethod
+    def _looks_blocked(response: requests.Response) -> bool:
+        low = (response.text or "")[:5000].lower()
+
+        markers = [
+            "cloudflare",
+            "captcha",
+            "just a moment",
+            "access denied",
+            "too many requests",
+            "rate limit",
+        ]
+
+        if any(marker in low for marker in markers):
+            return True
+
+        content_type = (
+            response.headers.get("Content-Type") or ""
+        ).lower()
+
+        return (
+            response.status_code in (429, 403)
+            and "json" not in content_type
+        )
+
+    # ----------------------------------------------------------------------
+    # تسجيل الدخول
+    # ----------------------------------------------------------------------
+    def _login_candidates(self) -> list[dict]:
+        """يرتب مسارات الدخول المحتملة."""
+        if self.login_routes:
+            return list(self.login_routes)
+
+        field_sets = [
+            {"code": "{code}", "password": "{pass}"},
+            {"student_code": "{code}", "password": "{pass}"},
+            {"studentCode": "{code}", "password": "{pass}"},
+            {"username": "{code}", "password": "{pass}"},
+            {"login": "{code}", "password": "{pass}"},
+            {"email": "{code}", "password": "{pass}"},
+            {"code": "{code}", "pass": "{pass}"},
+        ]
+
+        output: list[dict] = []
+
+        for path in LOGIN_PATHS:
+            for fields in field_sets:
+                output.append(
+                    {
+                        "method": "POST",
+                        "path": path,
+                        "fields": fields,
+                        "encode": "json",
+                    }
+                )
+
+        for path in ("/login", "/signin", "/api/login"):
+            for fields in field_sets[:3]:
+                output.append(
+                    {
+                        "method": "POST",
+                        "path": path,
+                        "fields": fields,
+                        "encode": "form",
+                    }
+                )
+
+        return output
+
+    def _probe_session(
+        self,
+        limit: int | None = None,
+    ) -> dict | None:
+        """يتحقق من صلاحية الجلسة الحالية."""
+
+        remembered = self._remembered("courses", "")
+
+        base = (
+            SESSION_PROBE_PATHS[:limit]
+            if limit
+            else list(SESSION_PROBE_PATHS)
+        )
+
+        paths = remembered + [
+            path for path in base
+            if path not in remembered
+        ]
+
+        for path in paths:
+            try:
+                status, body = self.request(
+                    "GET",
+                    path,
+                    sample_name=f"probe_{path}",
+                )
+            except QureoError:
+                continue
+
+            if status != 200:
+                continue
+
+            if isinstance(body, dict):
+                body_text = json.dumps(
+                    body,
+                    ensure_ascii=False,
+                ).lower()
+
+                if (
+                    any(
+                        key in body_text
+                        for key in (
+                            "login",
+                            "invalid",
+                            "unauthor",
+                            "denied",
+                        )
+                    )
+                    and not any(
+                        key in body_text
+                        for key in ("name", "student", "user")
+                    )
+                ):
+                    continue
+
+                if extract_entities(body, "course"):
+                    return {
+                        "path": path,
+                        "profile": body,
+                        "evidence": "courses",
+                    }
+
+                if _pick(
+                    body,
+                    [
+                        "id",
+                        "user",
+                        "student",
+                        "username",
+                        "email",
+                        "name",
+                    ],
+                ):
+                    return {
+                        "path": path,
+                        "profile": body,
+                        "evidence": "profile",
+                    }
+
+            elif isinstance(body, str) and len(body) > 200:
+                low = body.lower()
+
+                if not any(
+                    marker in low
+                    for marker in (
+                        'type="password"',
+                        "sign in",
+                        "تسجيل الدخول",
+                        "login form",
+                    )
+                ):
+                    return {
+                        "path": path,
+                        "profile": {"html": True},
+                        "evidence": "app-page",
+                    }
+
+        return None
+
+    def login(
+        self,
+        student_code: str,
+        password: str,
+    ) -> dict:
+        """يسجل الدخول ويرجع بيانات الحساب."""
+
+        if not student_code or not password:
+            raise LoginFailed(
+                "لازم تكتب كود الطالب وكلمة المرور."
+            )
+
+        candidates = self._login_candidates()
+        tried: list[str] = []
+
+        # محاولة استخدام جلسة محفوظة.
+        if (
+            self.saved_session
+            and self.settings.get("prefer_saved_session", True)
+        ):
+            probe = self._probe_session()
+
+            if probe:
+                profile = (
+                    probe["profile"]
+                    if isinstance(probe.get("profile"), dict)
+                    else {}
+                )
+
+                return {
+                    "ok": True,
+                    "route": {
+                        "method": "SESSION",
+                        "path": probe["path"],
+                    },
+                    "session_probe": probe["path"],
+                    "profile": profile,
+                    "user": self.extract_profile_info(profile),
+                    "reused_session": True,
+                }
+
+        for candidate in candidates[:40]:
+            path = candidate["path"]
+            encode = candidate.get("encode", "json")
+
+            body_obj = {
+                key: (
+                    student_code
+                    if value == "{code}"
+                    else password
+                )
+                for key, value in candidate["fields"].items()
+            }
+
+            tried.append(
+                f"{candidate['method']} {path} "
+                f"[{','.join(body_obj)}]"
+            )
+
+            try:
+                if encode == "form":
+                    status, body = self.request(
+                        "POST",
+                        path,
+                        data=body_obj,
+                        sample_name=f"login_form_{path}",
+                    )
+                else:
+                    status, body = self.request(
+                        "POST",
+                        path,
+                        json_body=body_obj,
+                        sample_name=f"login_json_{path}",
+                    )
+
+            except Blocked:
+                raise
+
+            except QureoError as exc:
+                self.last_error = str(exc)
+                continue
+
+            if status >= 400:
+                continue
+
+            token = _pick(
+                body,
+                [
+                    "token",
+                    "access_token",
+                    "accessToken",
+                    "jwt",
+                    "auth_token",
+                    "authToken",
+                ],
+            )
+
+            if isinstance(token, str) and token.strip():
+                self.session.headers["Authorization"] = (
+                    f"Bearer {token.strip()}"
+                )
+
+            probe = self._probe_session(limit=5)
+
+            if (
+                not probe
+                and isinstance(token, str)
+                and isinstance(body, dict)
+            ):
+                if _pick(
+                    body,
+                    ["user", "student", "profile", "account", "data"],
+                ):
+                    probe = {
+                        "path": path,
+                        "profile": body,
+                        "evidence": "login_response",
+                    }
+
+            if probe:
+                self.login_routes = [candidate]
+                save_json(
+                    LOGIN_ROUTES_FILE,
+                    self.login_routes,
+                )
+
+                profile = (
+                    probe["profile"]
+                    if isinstance(probe.get("profile"), dict)
+                    else {}
+                )
+
+                return {
+                    "ok": True,
+                    "route": candidate,
+                    "session_probe": probe["path"],
+                    "profile": profile,
+                    "user": self.extract_profile_info(profile),
+                }
+
+        raise LoginFailed(
+            "تسجيل الدخول فشل: كود الطالب أو كلمة المرور غير صحيحة، "
+            "أو مسار الدخول مختلف عن المعروف.",
+            detail="; ".join(tried[-12:]),
+        )
+
+    @staticmethod
+    def extract_profile_info(profile: dict) -> dict:
+        info = {
+            "name": "",
+            "grade": "",
+            "id": "",
+        }
+
+        if not isinstance(profile, dict):
+            return info
+
+        for _, node in _walk(profile):
+            if not isinstance(node, dict):
+                continue
+
+            if not info["name"]:
+                value = _pick(
+                    node,
+                    [
+                        "full_name",
+                        "fullName",
+                        "student_name",
+                        "studentName",
+                        "display_name",
+                        "displayName",
+                        "name",
+                        "username",
+                    ],
+                )
+
+                if isinstance(value, (str, int, float)):
+                    info["name"] = str(value)
+
+            if not info["grade"]:
+                value = _pick(
+                    node,
+                    [
+                        "grade",
+                        "grade_name",
+                        "gradeName",
+                        "grade_id",
+                        "gradeId",
+                        "class",
+                        "class_name",
+                        "level",
+                        "year",
+                    ],
+                )
+
+                if isinstance(value, (str, int, float)):
+                    info["grade"] = str(value)
+
+            if not info["id"]:
+                value = _pick(
+                    node,
+                    [
+                        "student_id",
+                        "studentId",
+                        "student_code",
+                        "studentCode",
+                        "id",
+                    ],
+                )
+
+                if isinstance(value, (str, int, float)):
+                    if str(value) != "":
+                        info["id"] = str(value)
+
+        return info
+
+    # ----------------------------------------------------------------------
+    # التشخيص واستكشاف المسارات
+    # ----------------------------------------------------------------------
+    @staticmethod
+    def _diagnostic_shape(body: Any) -> str:
+        """يصف شكل الرد فقط دون عرض محتواه."""
+
+        if isinstance(body, dict):
+            keys = [
+                str(key)[:40]
+                for key in list(body.keys())[:20]
+            ]
+
+            return "dict keys=" + ",".join(keys)
+
+        if isinstance(body, list):
+            return f"list length={len(body)}"
+
+        if isinstance(body, str):
+            return f"text length={len(body)}"
+
+        return type(body).__name__
+
+    def _diagnostic_summary(self) -> str:
+        """ملخص المسارات المجربة دون محتوى الاستجابات."""
+
+        if not self.last_path_diagnostics:
+            return "لم تُسجّل محاولات لمسارات تفاصيل الكورس."
+
+        return " | ".join(
+            f"{item.get('path')} => {item.get('result')}"
+            for item in self.last_path_diagnostics[-12:]
+        )
+
+    def _try_paths(
+        self,
+        paths: list[str],
+        *,
+        sample_tag: str,
+    ) -> tuple[Any, str] | tuple[None, str]:
+
+        self.last_path_diagnostics = []
+        seen: set[str] = set()
+
+        for path in paths:
+            if not path or path in seen:
+                continue
+
+            seen.add(path)
+
+            try:
+                status, body = self.request(
+                    "GET",
+                    path,
+                    sample_name=f"{sample_tag}_{path}",
+                )
+
+            except Blocked as exc:
+                self.last_path_diagnostics.append(
+                    {
+                        "path": path,
+                        "result": (
+                            f"blocked status={exc.status or 'unknown'}"
+                        ),
+                    }
+                )
+                raise
+
+            except QureoError as exc:
+                self.last_path_diagnostics.append(
+                    {
+                        "path": path,
+                        "result": (
+                            f"error={exc.__class__.__name__} "
+                            f"status={exc.status or 'unknown'}"
+                        ),
+                    }
+                )
+                continue
+
+            self.last_path_diagnostics.append(
+                {
+                    "path": path,
+                    "result": (
+                        f"HTTP {status}; "
+                        f"{self._diagnostic_shape(body)}"
+                    ),
+                }
+            )
+
+            if status == 200 and isinstance(body, (dict, list)):
+                return body, path
+
+            if status in (401, 403):
+                raise SessionExpired(
+                    "الجلسة انتهت أو لا تسمح بقراءة الكورس. "
+                    "سجّل الدخول مرة أخرى.",
+                    status=status,
+                    detail=self._diagnostic_summary(),
+                )
+
+        return None, ""
+
+    def get_dashboard(self) -> tuple[Any, str]:
+        remembered = self._remembered("courses", "")
+
+        paths = remembered + [
+            path
+            for path in (
+                COURSE_PATHS
+                + [
+                    "/api/dashboard",
+                    "/dashboard",
+                    "/api/home",
+                ]
+            )
+            if path not in remembered
+        ]
+
+        body, path = self._try_paths(
+            paths,
+            sample_tag="dash",
+        )
+
+        return body, path
+
+    def get_courses(self) -> list[dict]:
+        body, path = self.get_dashboard()
+
+        if body is None:
+            raise ShapeError(
+                "لم أستطع قراءة بيانات المنصة بعد الدخول "
+                "(لا توجد استجابة JSON من أي مسار معروف)."
+            )
+
+        courses = extract_entities(body, "course")
+
+        if not courses:
+            raise ShapeError(
+                "الاستجابة وصلت لكن لم أجد فيها قائمة كورسات. "
+                "شكل البيانات مختلف عن المعروف."
+            )
+
+        self._remember("courses", path)
+
+        return [
+            normalize_entity(course) | {"source_path": path}
+            for course in courses
+        ]
+
+    # ----------------------------------------------------------------------
+    # حفظ واسترجاع المسارات
+    # ----------------------------------------------------------------------
+    def _remember(
+        self,
+        key: str,
+        path: str,
+        id_value: str | None = None,
+    ) -> None:
+        """يحفظ المسار الناجح كقالب قابل لإعادة الاستخدام."""
+
+        if not path:
+            return
+
+        template = path
+
+        if id_value and str(id_value) in template:
+            template = template.replace(
+                str(id_value),
+                "{id}",
+            )
+
+        items = self.routes.setdefault(key, [])
+
+        if template not in items:
+            items.insert(0, template)
+            save_json(ROUTES_FILE, self.routes)
+
+    def _remembered(
+        self,
+        key: str,
+        id_value: str,
+    ) -> list[str]:
+        """يرجع المسارات المحفوظة المناسبة للمعرف الحالي."""
+
+        output = []
+
+        for template in self.routes.get(key, []):
+            if "{id}" in template:
+                if id_value:
+                    output.append(
+                        template.format(id=id_value)
+                    )
+            else:
+                if (
+                    not id_value
+                    or str(id_value) in template
+                ):
+                    output.append(template)
+
+        return output
+
+    # ----------------------------------------------------------------------
+    # قراءة الكورسات والفصول
+    # ----------------------------------------------------------------------
+    def get_course_detail(
+        self,
+        course: dict,
+    ) -> tuple[dict, str]:
+
+        course = course if isinstance(course, dict) else {}
+
+        title = str(
+            course.get("title") or "بدون عنوان"
+        )
+
+        course_id = str(
+            course.get("id") or ""
+        ).strip()
+
+        raw = (
+            course.get("raw")
+            if isinstance(course.get("raw"), dict)
+            else {}
+        )
+
+        # قد تكون الفصول موجودة داخل بيانات الكورس نفسها.
+        if extract_entities(raw, "chapter"):
+            return raw, "embedded"
+
+        if not course_id:
+            raise EmbedNotFound(
+                f"لا يمكن قراءة تفاصيل الكورس «{title}»: "
+                "المنصة لم تُرجع معرفًا للكورس.",
+                detail=(
+                    "معرف الكورس فارغ؛ يلزم فحص حقول "
+                    "استجابة قائمة الكورسات."
+                ),
+            )
+
+        paths = self._remembered(
+            "course_detail",
+            course_id,
+        )
+
+        paths += [
+            path.format(id=course_id)
+            for path in COURSE_DETAIL_PATHS
+            if "{id}" in path
+        ]
+
+        body, path = self._try_paths(
+            paths,
+            sample_tag=f"course_{course_id}",
+        )
+
+        if body is None:
+            raise EmbedNotFound(
+                f"فشل قراءة تفاصيل الكورس «{title}». "
+                "لم يُرجع أي مسار مجرّب بيانات JSON صالحة.",
+                detail=self._diagnostic_summary(),
+            )
+
+        self._remember(
+            "course_detail",
+            path,
+            course_id,
+        )
+
+        return body, path
+
+    def get_chapters(self, course: dict) -> list[dict]:
+        body, source_path = self.get_course_detail(course)
+
+        chapters = extract_entities(
+            body,
+            "chapter",
+        )
+
+        if not chapters:
+            if isinstance(body, dict):
+                shape = "مفاتيح الرد: " + ", ".join(
+                    str(key)[:40]
+                    for key in list(body.keys())[:20]
+                )
+
+            elif isinstance(body, list):
+                shape = (
+                    f"الرد قائمة وعدد عناصرها {len(body)}"
+                )
+
+            else:
+                shape = (
+                    f"نوع الرد: {type(body).__name__}"
+                )
+
+            raise EmbedNotFound(
+                f"تمت قراءة الكورس «{course.get('title', 'بدون عنوان')}» "
+                f"من المسار {source_path} لكن لم أتعرف على قائمة الفصول.",
+                detail=shape,
+            )
+
+        return [
+            normalize_entity(chapter)
+            for chapter in chapters
+        ]
+
+    # ----------------------------------------------------------------------
+    # قراءة الدروس
+    # ----------------------------------------------------------------------
+    def get_lessons(self, chapter: dict) -> list[dict]:
+
+        embedded = extract_entities(
+            chapter.get("raw", {}),
+            "lesson",
+        )
+
+        if embedded:
+            return [
+                normalize_entity(item)
+                for item in embedded
+            ]
+
+        chapter_id = chapter.get("id", "")
+
+        paths = self._remembered(
+            "chapter_detail",
+            chapter_id,
+        )
+
+        paths += [
+            path.format(id=chapter_id)
+            for path in CHAPTER_DETAIL_PATHS
+            if chapter_id
+        ]
+
+        body, path = self._try_paths(
+            paths,
+            sample_tag=f"chapter_{chapter_id}",
+        )
+
+        if body is None:
+            raise EmbedNotFound(
+                f"فشل قراءة دروس الفصل: {chapter.get('title', '')}",
+                detail=self._diagnostic_summary(),
+            )
+
+        self._remember(
+            "chapter_detail",
+            path,
+            chapter_id,
+        )
+
+        lessons = extract_entities(
+            body,
+            "lesson",
+        )
+
+        if not lessons:
+            raise EmbedNotFound(
+                f"الفصل «{chapter.get('title', '')}» لا يحتوي دروسًا."
+            )
+
+        return [
+            normalize_entity(item)
+            for item in lessons
+        ]
+
+    # ----------------------------------------------------------------------
+    # قراءة الأنشطة
+    # ----------------------------------------------------------------------
+    def get_activities(self, lesson: dict) -> list[dict]:
+
+        embedded = extract_entities(
+            lesson.get("raw", {}),
+            "activity",
+        )
+
+        if embedded:
+            return [
+                normalize_entity(item)
+                for item in embedded
+            ]
+
+        lesson_id = lesson.get("id", "")
+
+        paths = self._remembered(
+            "lesson_detail",
+            lesson_id,
+        )
+
+        paths += [
+            path.format(id=lesson_id)
+            for path in LESSON_DETAIL_PATHS
+            if lesson_id
+        ]
+
+        body, path = self._try_paths(
+            paths,
+            sample_tag=f"lesson_{lesson_id}",
+        )
+
+        if body is None:
+            raise EmbedNotFound(
+                f"فشل قراءة أنشطة الدرس: {lesson.get('title', '')}",
+                detail=self._diagnostic_summary(),
+            )
+
+        self._remember(
+            "lesson_detail",
+            path,
+            lesson_id,
+        )
+
+        activities = extract_entities(
+            body,
+            "activity",
+        )
+
+        if not activities:
+            activities = extract_entities(
+                body,
+                "question",
+            )
+
+        if not activities:
+            raise EmbedNotFound(
+                f"الدرس «{lesson.get('title', '')}» لا يحتوي أنشطة."
+            )
+
+        return [
+            normalize_entity(item)
+            for item in activities
+        ]
+
+    # ----------------------------------------------------------------------
+    # تفاصيل النشاط
+    # ----------------------------------------------------------------------
+    def get_activity_detail(self, activity: dict) -> dict:
+
+        embedded = extract_entities(
+            activity.get("raw", {}),
+            "question",
+        )
+
+        if embedded:
+            return activity["raw"]
+
+        activity_id = activity.get("id", "")
+
+        paths = self._remembered(
+            "activity_detail",
+            activity_id,
+        )
+
+        paths += [
+            path.format(id=activity_id)
+            for path in ACTIVITY_DETAIL_PATHS
+            if activity_id
+        ]
+
+        body, path = self._try_paths(
+            paths,
+            sample_tag=f"act_{activity_id}",
+        )
+
+        if body is None:
+            return activity.get("raw", {})
+
+        self._remember(
+            "activity_detail",
+            path,
+            activity_id,
+        )
+
+        return body
+
+    # ----------------------------------------------------------------------
+    # تسليم الإجابات
+    # ----------------------------------------------------------------------
+    def submit_answer(
+        self,
+        activity: dict,
+        payload: dict,
+    ) -> tuple[bool, Any]:
+
+        activity_id = activity.get("id", "")
+
+        paths = self._remembered(
+            "submit",
+            activity_id,
+        )
+
+        # اشتقاق مسارات التسليم من مسار تفاصيل النشاط المحفوظ.
+        for detail in self._remembered(
+            "activity_detail",
+            activity_id,
+        ):
+            for suffix in (
+                "/submit",
+                "/answer",
+                "/submit-answer",
+            ):
+                candidate = (
+                    detail.rstrip("/") + suffix
+                )
+
+                if candidate not in paths:
+                    paths.append(candidate)
+
+        paths += [
+            path.format(id=activity_id)
+            for path in SUBMIT_PATHS
+            if activity_id
+        ]
+
+        for path in paths:
+            for method in ("POST", "PUT", "PATCH"):
+                try:
+                    status, body = self.request(
+                        method,
+                        path,
+                        json_body=payload,
+                        sample_name=(
+                            f"submit_{activity_id}_{path}"
+                        ),
+                    )
+
+                except Blocked:
+                    raise
+
+                except QureoError:
+                    continue
+
+                if 200 <= status < 300:
+                    self._remember(
+                        "submit",
+                        path,
+                        activity_id,
+                    )
+
+                    return True, body
+
+                if status in (401, 403):
+                    raise SessionExpired(
+                        "الجلسة انتهت أثناء التسليم.",
+                        status=status,
+                    )
+
+        return False, None
+
+    # ----------------------------------------------------------------------
+    # إغلاق الاتصال
+    # ----------------------------------------------------------------------
+    def close(self) -> None:
+        try:
+            self.session.close()
         except Exception:
             pass
