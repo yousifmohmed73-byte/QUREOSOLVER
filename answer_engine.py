@@ -2,24 +2,268 @@
 # -*- coding: utf-8 -*-
 """
 Answer engine compatible with solver.py.
-
-Provides:
-- normalize_text
-- AnswerEngine.questions_of
-- AnswerEngine.solve
-- AnswerEngine.build_payloads
-- AnswerEngine.response_is_correct
-- AnswerEngine.learn
+Keeps the original AI configuration and answers.json storage.
 """
 
+import hashlib
+import json
+import os
 import re
+import threading
 from typing import Any
 
-import answer_engine as answer_store
+import requests
 
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ANSWERS_PATH = os.path.join(HERE, "answers.json")
+
+ENV_FILES = ("bot.env", ".env")
+ENV_KEYS = ("AI_BASE_URL", "AI_KEY", "AI_MODEL", "AI_TIMEOUT")
+
+AI_BASE = ""
+AI_KEY = ""
+AI_MODEL = "gpt-4o-mini"
+AI_TIMEOUT = 90
+
+_env_state = {"stamp": None, "loaded": []}
+
+
+# ---------------------------------------------------------
+# Environment settings
+# ---------------------------------------------------------
+
+def _env_paths():
+    paths = []
+    for name in ENV_FILES:
+        path = os.path.join(HERE, name)
+        if os.path.exists(path):
+            paths.append(path)
+    return paths
+
+
+def _stamp(paths):
+    result = []
+    for path in paths:
+        try:
+            stat = os.stat(path)
+            result.append((path, stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            result.append((path, None, None))
+    return tuple(result)
+
+
+def load_env(force=False):
+    loaded = {}
+
+    for path in _env_paths():
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as file:
+                for line in file:
+                    line = line.strip()
+
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+
+                    if line.startswith("export "):
+                        line = line[7:].strip()
+
+                    key, value = line.split("=", 1)
+                    key = key.strip()
+                    value = value.strip().strip('"').strip("'")
+
+                    if not key:
+                        continue
+
+                    if force or not os.environ.get(key):
+                        os.environ[key] = value
+
+                    loaded[key] = value
+
+        except OSError:
+            continue
+
+    _env_state["loaded"] = sorted(loaded)
+    return loaded
+
+
+def _apply_env():
+    global AI_BASE, AI_KEY, AI_MODEL, AI_TIMEOUT
+
+    AI_BASE = (os.environ.get("AI_BASE_URL") or "").rstrip("/")
+    AI_KEY = os.environ.get("AI_KEY") or ""
+    AI_MODEL = os.environ.get("AI_MODEL") or "gpt-4o-mini"
+
+    try:
+        AI_TIMEOUT = int(os.environ.get("AI_TIMEOUT") or 90)
+    except (TypeError, ValueError):
+        AI_TIMEOUT = 90
+
+    return bool(AI_BASE and AI_KEY)
+
+
+def reload_env(force=True):
+    load_env(force=force)
+    _env_state["stamp"] = _stamp(_env_paths())
+    return _apply_env()
+
+
+def _maybe_reload():
+    paths = _env_paths()
+    stamp = _stamp(paths)
+
+    if stamp != _env_state["stamp"] or (not AI_KEY and paths):
+        _env_state["stamp"] = stamp
+        load_env()
+        _apply_env()
+
+    return ai_available()
+
+
+def env_keys():
+    return list(_env_state.get("loaded") or [])
+
+
+load_env()
+_apply_env()
+_env_state["stamp"] = _stamp(_env_paths())
+
+
+# ---------------------------------------------------------
+# Local answers storage
+# ---------------------------------------------------------
+
+def _norm(text):
+    text = (text or "").strip().lower()
+    return re.sub(r"\s+", " ", text)
+
+
+def _hash(text):
+    return hashlib.sha1(
+        _norm(text).encode("utf-8")
+    ).hexdigest()[:16]
+
+
+_answers_lock = threading.Lock()
+
+
+def load_answers():
+    try:
+        with open(ANSWERS_PATH, encoding="utf-8") as file:
+            return json.load(file) or {}
+    except Exception:
+        return {}
+
+
+def save_answers(data):
+    temp_path = ANSWERS_PATH + ".tmp"
+
+    with open(temp_path, "w", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False, indent=2)
+
+    os.replace(temp_path, ANSWERS_PATH)
+
+
+def remember(question, answer):
+    if not answer or not (question or "").strip():
+        return False
+
+    with _answers_lock:
+        data = load_answers()
+        data[_hash(question)] = answer
+        data[_norm(question)] = answer
+        save_answers(data)
+
+    return True
+
+
+def local_answer(question):
+    with _answers_lock:
+        data = load_answers()
+
+    if not data:
+        return None
+
+    key = _norm(question)
+    return data.get(key) or data.get(_hash(question))
+
+
+# ---------------------------------------------------------
+# AI answer provider
+# ---------------------------------------------------------
+
+def ai_available():
+    return bool(AI_BASE and AI_KEY)
+
+
+def status():
+    _maybe_reload()
+
+    return {
+        "ai": ai_available(),
+        "model": AI_MODEL if ai_available() else None,
+        "base": AI_BASE if ai_available() else None,
+        "keys_file": env_keys(),
+        "answers": len(load_answers()),
+    }
+
+
+def ai_answer(question, context=""):
+    if not _maybe_reload():
+        return None
+
+    system = (
+        "أنت مساعد تعليمي. أجب عن السؤال بدقة، "
+        "وأرجع الإجابة النهائية بوضوح."
+    )
+
+    user = question
+
+    if context:
+        user = "السياق:\n%s\n\nالسؤال:\n%s" % (context, question)
+
+    try:
+        response = requests.post(
+            AI_BASE + "/chat/completions",
+            headers={
+                "Authorization": "Bearer " + AI_KEY,
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": AI_MODEL,
+                "temperature": 0,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+            },
+            timeout=AI_TIMEOUT,
+        )
+
+        if response.status_code >= 400:
+            return None
+
+        data = response.json()
+        result = data["choices"][0]["message"]["content"] or ""
+        result = result.strip()
+        result = re.sub(r"^```[a-zA-Z]*\n?", "", result)
+        result = re.sub(r"\n?```$", "", result).strip()
+
+        return result or None
+
+    except Exception:
+        return None
+
+
+def answer(question, context=""):
+    return local_answer(question) or ai_answer(question, context)
+
+
+# ---------------------------------------------------------
+# Solver compatibility helpers
+# ---------------------------------------------------------
 
 def normalize_text(value: Any) -> str:
-    """Normalize text for matching questions and answers."""
     if value is None:
         return ""
 
@@ -28,31 +272,40 @@ def normalize_text(value: Any) -> str:
     text = text.replace("ى", "ي").replace("ة", "ه")
     text = re.sub(r"\s+", " ", text)
     text = re.sub(r"[؟?!.،,:;]+", "", text)
+
     return text.strip()
 
 
 def _first(data: dict, keys: tuple):
+    if not isinstance(data, dict):
+        return None
+
     for key in keys:
         value = data.get(key)
+
         if value not in (None, "", [], {}):
             return value
+
     return None
 
 
 def _walk_questions(node: Any):
-    """Find question-like dictionaries in nested activity data."""
     if isinstance(node, dict):
         keys = {
-            str(k).lower().replace("-", "_")
-            for k in node.keys()
+            str(key).lower().replace("-", "_")
+            for key in node.keys()
         }
 
-        question_markers = {
-            "question", "prompt", "question_text",
-            "questiontext", "statement", "content"
+        markers = {
+            "question",
+            "prompt",
+            "question_text",
+            "questiontext",
+            "statement",
+            "content",
         }
 
-        if keys.intersection(question_markers):
+        if keys.intersection(markers):
             yield node
 
         for value in node.values():
@@ -69,22 +322,31 @@ def _option_text(option: Any) -> str:
 
     if isinstance(option, dict):
         value = _first(option, (
-            "text", "title", "label", "value",
-            "content", "name", "answer"
+            "text",
+            "title",
+            "label",
+            "value",
+            "content",
+            "name",
+            "answer",
         ))
+
         if value is not None:
             return str(value).strip()
 
     return ""
 
 
+# ---------------------------------------------------------
+# AnswerEngine class
+# ---------------------------------------------------------
+
 class AnswerEngine:
-    """Question extraction, answer lookup and submission payload helpers."""
 
     def __init__(self):
         pass
 
-    def questions_of(self, detail: dict) -> list[dict]:
+    def questions_of(self, detail: dict) -> list:
         if not isinstance(detail, dict):
             return []
 
@@ -93,49 +355,67 @@ class AnswerEngine:
 
         for raw in _walk_questions(detail):
             prompt = _first(raw, (
-                "prompt", "question", "question_text",
-                "questionText", "text", "statement",
-                "content", "title"
+                "prompt",
+                "question",
+                "question_text",
+                "questionText",
+                "text",
+                "statement",
+                "content",
+                "title",
             ))
 
             if isinstance(prompt, dict):
                 prompt = _first(prompt, (
-                    "text", "content", "title", "value"
+                    "text",
+                    "content",
+                    "title",
+                    "value",
                 ))
 
             if not isinstance(prompt, (str, int, float)):
                 continue
 
             prompt = str(prompt).strip()
+
             if not prompt:
                 continue
 
             normalized = normalize_text(prompt)
+
             if not normalized or normalized in seen:
                 continue
 
             seen.add(normalized)
 
             options = _first(raw, (
-                "options", "choices", "answers",
-                "alternatives", "responses"
+                "options",
+                "choices",
+                "answers",
+                "alternatives",
+                "responses",
             ))
 
             if not isinstance(options, list):
                 options = []
 
             clean_options = []
+
             for option in options:
-                text = _option_text(option)
-                if text:
+                option_text = _option_text(option)
+
+                if option_text:
                     clean_options.append({
-                        "text": text,
-                        "raw": option
+                        "text": option_text,
+                        "raw": option,
                     })
 
             question_id = _first(raw, (
-                "id", "question_id", "questionId",
-                "uuid", "key"
+                "id",
+                "question_id",
+                "questionId",
+                "uuid",
+                "key",
             ))
 
             found.append({
@@ -152,28 +432,30 @@ class AnswerEngine:
             return None
 
         prompt = str(question.get("prompt") or "").strip()
+
         if not prompt:
             return None
 
-        context = ""
         options = question.get("options") or []
+        context = ""
 
         if options:
             context = "الاختيارات:\n" + "\n".join(
-                f"{i + 1}. {item['text']}"
-                for i, item in enumerate(options)
+                "%s. %s" % (index + 1, item["text"])
+                for index, item in enumerate(options)
             )
 
-        result = answer_store.answer(prompt, context)
+        # Use the functions defined in this same module.
+        result = answer(prompt, context)
 
         if result is None:
             return None
 
         result = str(result).strip()
+
         if not result:
             return None
 
-        # Match an AI/text answer to an existing option when possible.
         normalized_result = normalize_text(result)
 
         for index, option in enumerate(options):
@@ -192,11 +474,12 @@ class AnswerEngine:
                     "index": index,
                 }
 
-        # Numeric answer may refer to an option number.
         if result.isdigit() and options:
             number = int(result)
+
             if 1 <= number <= len(options):
                 option = options[number - 1]
+
                 return {
                     "value": option["text"],
                     "text": option["text"],
@@ -213,20 +496,22 @@ class AnswerEngine:
         self,
         activity: dict,
         question: dict,
-        answer: dict
-    ) -> list[dict]:
-        """Build common answer request formats from actual question data."""
+        answer_data: dict
+    ) -> list:
 
         activity_id = activity.get("id")
         question_id = question.get("id")
 
-        raw_answer = answer.get("option")
-        answer_value = answer.get("value")
-        answer_text = answer.get("text") or answer_value
+        raw_answer = answer_data.get("option")
+        answer_value = answer_data.get("value")
+        answer_text = answer_data.get("text") or answer_value
 
         if isinstance(raw_answer, dict):
             option_id = _first(raw_answer, (
-                "id", "option_id", "optionId", "value"
+                "id",
+                "option_id",
+                "optionId",
+                "value",
             ))
         else:
             option_id = raw_answer
@@ -237,16 +522,17 @@ class AnswerEngine:
             if payload not in payloads:
                 payloads.append(payload)
 
-        # Common question/answer formats.
         if question_id:
             add({
                 "question_id": question_id,
                 "answer": answer_value,
             })
+
             add({
                 "questionId": question_id,
                 "answer": answer_value,
             })
+
             add({
                 "question_id": question_id,
                 "answer_text": answer_text,
@@ -265,6 +551,7 @@ class AnswerEngine:
                     "question_id": question_id,
                     "answer_id": option_id,
                 })
+
                 add({
                     "questionId": question_id,
                     "selectedOptionId": option_id,
@@ -282,7 +569,6 @@ class AnswerEngine:
         return payloads
 
     def response_is_correct(self, response: Any):
-        """Return True/False only when the response clearly says so."""
         if isinstance(response, bool):
             return response
 
@@ -290,21 +576,24 @@ class AnswerEngine:
             return None
 
         true_keys = {
-            "iscorrect", "correct", "is_correct",
-            "success", "passed"
+            "iscorrect",
+            "correct",
+            "is_correct",
+            "success",
+            "passed",
         }
 
         false_keys = {
-            "incorrect", "isincorrect", "is_wrong",
-            "wrong"
+            "incorrect",
+            "isincorrect",
+            "is_wrong",
+            "wrong",
         }
 
         def inspect(node):
             if isinstance(node, dict):
                 for key, value in node.items():
-                    normalized_key = (
-                        str(key).lower().replace("-", "_")
-                    )
+                    normalized_key = str(key).lower().replace("-", "_")
 
                     if normalized_key in true_keys:
                         if value is True:
@@ -316,12 +605,14 @@ class AnswerEngine:
                         return False
 
                     result = inspect(value)
+
                     if result is not None:
                         return result
 
             elif isinstance(node, list):
                 for item in node:
                     result = inspect(item)
+
                     if result is not None:
                         return result
 
@@ -332,14 +623,13 @@ class AnswerEngine:
     def learn(
         self,
         question: dict,
-        answer: dict,
+        answer_data: dict,
         activity_id=None
     ):
-        """Save an answer for future reuse."""
         prompt = str(question.get("prompt") or "").strip()
-        value = answer.get("value") or answer.get("text")
+        value = answer_data.get("value") or answer_data.get("text")
 
         if not prompt or value is None:
             return False
 
-        return answer_store.remember(prompt, value)
+        return remember(prompt, value)
