@@ -1,3 +1,4 @@
+
 """محرك الحل: ينسّق الدخول → تحديد الصف → الكورسات → الفصول → الدروس → الأنشطة → الأسئلة.
 
 قاعدة أساسية: لا نخمّن الصف. لو الإشارات غير مؤكدة نتوقف برسالة واضحة
@@ -31,7 +32,7 @@ GRADE_LABELS = {"1": "أولى ثانوي", "2": "ثانية ثانوي"}
 
 GRADE_PATTERNS = {
     "1": [
-        r"أول[ىي]\s*ثانو", r"الاول\s*الثانوي", r"الصف\s*الاول\s*الثانوي",
+        r"اول[ىي]\s*ثانو", r"الاول\s*الثانوي", r"الصف\s*الاول\s*الثانوي",
         r"first\s*(secondary|year)", r"grade\s*10\b", r"\bg10\b", r"10th\s*grade",
         r"year\s*10\b", r"sec\s*1\b", r"secondary\s*1\b",
     ],
@@ -344,7 +345,6 @@ class Solver:
         except QureoError as exc:
             course_failed = True
 
-            # التعديل: الاحتفاظ بالتفاصيل التشخيصية للخطأ
             error_detail = getattr(exc, "detail", None) or ""
 
             self.stats["errors"].append({
