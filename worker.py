@@ -103,7 +103,7 @@ def claim_job():
         return {
             "id": job["id"],
             "credential_blob": job["credential_blob"],
-            "grade": job["grade"] if "grade" in job.keys() else None
+            "grade": job["grade"]
         }
 
     except Exception:
@@ -195,70 +195,108 @@ def fail_job_and_refund(job_id, reason="فشلت العملية. تمت إعاد
         con.close()
 
 
+def normalize_grade(value):
+    value = str(value or "").strip()
+
+    if value in ("أولى ثانوي", "الصف الأول الثانوي", "1", "10"):
+        return "1"
+
+    if value in ("ثانية ثانوي", "الصف الثاني الثانوي", "2", "11"):
+        return "2"
+
+    return None
+
+
 def process_job(job):
     job_id = job["id"]
-    grade = job.get("grade")
+    client = None
 
     try:
         student_id, student_password = decrypt_credentials(
             job["credential_blob"]
         )
 
-        import qureo
-        import solver
+        from qureo import QureoClient
+        from solver import Solver
+        from answer_engine import AnswerEngine
+
+        grade = normalize_grade(job.get("grade"))
+
+        if not grade:
+            raise RuntimeError(
+                "الصف الدراسي غير معروف. أعد إرسال الطلب واختر الصف."
+            )
 
         logging.info(
             "Starting job %s | grade=%s",
             job_id,
-            grade or "not-selected"
+            grade
         )
 
-        update_job_message(job_id, "جاري الاتصال بمنصة كيرو...")
-
-        proxy = os.environ.get("QUREO_PROXY")
-
-        client = qureo.QureoClient(
-            proxy=proxy,
-            timeout=35
+        update_job_message(
+            job_id,
+            "جاري تجهيز محرك QUREO..."
         )
 
-        client.login(student_id, student_password)
+        # QureoClient يقرأ إعدادات الاتصال من config.py
+        client = QureoClient(job_id=job_id)
 
-        update_job_message(job_id, "تم تسجيل الدخول. جاري تحديد الكورسات...")
+        def emit(stage, message="", percent=None, **kwargs):
+            if message:
+                logging.info(
+                    "Job %s | %s | %s",
+                    job_id,
+                    stage,
+                    message
+                )
+                update_job_message(job_id, message)
 
-        def report(message):
-            logging.info("Job %s: %s", job_id, message)
-            update_job_message(job_id, message)
-
-        # هذه الدالة ستُضاف في تحديث solver.py التالي.
-        reporter = solver.solve_all_courses(
-            client,
-            say=report,
-            grade=grade
+        update_job_message(
+            job_id,
+            "تم تجهيز المحرك. جاري بدء تسجيل الدخول..."
         )
 
-        if reporter is None:
-            raise RuntimeError("محرك الحل لم يرجع تقريرًا.")
+        engine = AnswerEngine()
 
-        stats = getattr(reporter, "stats", {}) or {}
-        lines = getattr(reporter, "lines", []) or []
+        solver = Solver(
+            client=client,
+            engine=engine,
+            grade=grade,
+            emit=emit
+        )
 
-        if not stats and lines:
-            last = str(lines[-1])
-            if "مفيش كورسات" in last or "لم يتم العثور" in last:
-                raise RuntimeError(last)
+        # تسجيل الدخول يتم داخل Solver.run مرة واحدة.
+        stats = solver.run(
+            student_code=student_id,
+            password=student_password
+        )
+
+        if not isinstance(stats, dict):
+            raise RuntimeError(
+                "محرك الحل لم يرجع تقريرًا صالحًا."
+            )
 
         message = (
-            "اكتملت محاولة التنفيذ.\n"
-            "الفصول المكتملة: %s\n"
-            "الدروس المكتملة: %s\n"
-            "الأسئلة: %s\n"
+            "اكتملت العملية.\n"
+            "الصف: %s\n"
+            "الكورسات: %s\n"
+            "الفصول: %s\n"
+            "الدروس: %s\n"
+            "الأنشطة المكتملة: %s\n"
+            "الأنشطة المحلولة: %s\n"
+            "الأسئلة التي تمت معالجتها: %s\n"
+            "الأسئلة التي تحتاج إجابة: %s\n"
             "الأخطاء: %s"
         ) % (
-            stats.get("chapters_done", 0),
-            stats.get("lectures_done", 0),
-            stats.get("questions", 0),
-            stats.get("errors", 0)
+            stats.get("grade_label", grade),
+            stats.get("courses_matched", 0),
+            stats.get("chapters", 0),
+            stats.get("lessons", 0),
+            stats.get("activities_completed", 0),
+            stats.get("activities_solved", 0),
+            stats.get("questions_solved", 0),
+            stats.get("needs_answer", 0),
+            len(stats.get("errors", []))
         )
 
         complete_job(job_id, message)
@@ -273,7 +311,17 @@ def process_job(job):
                 "فشلت العملية: %s — تمت إعادة الرصيد." % str(exc)[:500]
             )
         except Exception:
-            logging.exception("Could not refund failed job %s", job_id)
+            logging.exception(
+                "Could not refund failed job %s",
+                job_id
+            )
+
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 def main():
